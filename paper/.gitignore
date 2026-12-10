@@ -2,5 +2,5 @@
 # Only the final presentation and report are tracked.
 *
 !.gitignore
-!aiTherapist_Sonia_Panel4.pdf
-!aiTherapist_Sonia_Panel4.pptx
+!report.pdf
+!ppt.pptx
