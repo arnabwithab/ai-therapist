@@ -25,6 +25,12 @@ serving = [
     # (eval gens F017-11+ ran against it); newer vLLM removed in-tree GGUF entirely.
     "vllm==0.22.1",
 ]
+crisis = [
+    # F029 probe pipeline (hidden-state extraction needs torch/transformers from `serving`).
+    "peft>=0.17.0",
+    "pyarrow>=18.0.0",
+    "scikit-learn>=1.5.0",
+]
 
 [tool.black]
 line-length = 100

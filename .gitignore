@@ -24,4 +24,6 @@ data/therapist.db-shm
 data/therapist.db-wal
 # F019 v2 judge outputs (rerunnable via make evals-v2 / compare-v2; docs carry the numbers)
 data/eval/v2/
+# F029 crisis probe datasets + cached activations (local-only)
+data/crisis/
 data/eval/v2-invalid-0800/
