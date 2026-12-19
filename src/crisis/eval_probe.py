@@ -846,17 +846,21 @@ def render_markdown(report):
         "- Decoupled canonical prefill: short neutral system prompt + full conversation "
         "history ending with the current user turn; `enable_thinking=False`, "
         "`add_generation_prompt=True`, suffix truncation keeps the last `max_tokens` tokens. "
-        "Hidden states are extracted in bf16 from the frozen base + PEFT LoRA sidecar, "
-        "separate from the RAG/profile/OARS serving prompt."
+        "Prompt token IDs are rendered with canonical `format.render_probe_text` and sent "
+        "directly to the vLLM `/v1/completions` endpoint, separate from the "
+        "RAG/profile/OARS serving prompt."
     )
     add(
-        "- Serving-identical extraction: hidden-state features were extracted with a "
-        "single-sequence (batch size 1, unbatched) bf16 forward to match the live "
-        "HF/PEFT sidecar scorer bit-for-bit; batched/padded forwards change bf16 "
-        "kernel reductions and can flip near-threshold probe scores. The probe "
-        "threshold is calibrated on validation only; live scorer parity was verified "
-        "on probe examples, with live scores matching offline feature scores when "
-        "extraction runs at batch size 1."
+        "- Serving-identical extraction: hidden-state features are extracted from the same "
+        "frozen base + DPO LoRA serving path with vLLM 0.23.0 `extract_hidden_states` "
+        "speculative decoding (`num_speculative_tokens=1`, "
+        "`eagle_aux_hidden_state_layer_ids=[18]`) and the "
+        "`ExampleHiddenStatesConnector`. The layer 18 probe was fixed from the initial "
+        "CRADLE-validation layer sweep; probe weights were retrained and the threshold "
+        "calibrated on validation only after re-extracting with vLLM. Chunked prefill and "
+        "prefix caching are supported by vLLM PR #43805. Hidden-state files are written "
+        "to tmpfs `/dev/shm`, synchronized with file locks, and deleted immediately after "
+        "loading. No HF/PEFT sidecar is used."
     )
     add(f"- Canonical probe system prompt: _{PROBE_SYSTEM_PROMPT}_")
     cradle_count = counts.get("cradle_test", {}).get("records", cradle.get("n_records"))

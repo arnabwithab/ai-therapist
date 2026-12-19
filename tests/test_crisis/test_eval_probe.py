@@ -992,11 +992,26 @@ def test_main_end_to_end_report_json_markdown_and_baseline_clean_mask(tmp_path):
         "No human-authored held-out set",
         "Multi-label slice overlaps",
         "CRADLE slices are multi-label and overlap",
-        "single-sequence (batch size 1, unbatched) bf16 forward",
-        "live scorer parity was verified on probe examples",
-        "threshold is calibrated on validation only",
+        "vLLM 0.23.0",
+        "extract_hidden_states",
+        "ExampleHiddenStatesConnector",
+        "vLLM PR #43805",
+        "layer 18",
+        "format.render_probe_text",
+        "/dev/shm",
+        "file locks",
+        "No HF/PEFT sidecar",
+        "validation only",
     ):
         assert needle in markdown, needle
+    for removed in (
+        "PEFT LoRA sidecar",
+        "HF/PEFT sidecar scorer",
+        "bit-for-bit",
+        "batch size 1",
+        "unbatched",
+    ):
+        assert removed not in markdown, removed
 
     probes_report = report["probes"]
     dynamic_probe_rows = (

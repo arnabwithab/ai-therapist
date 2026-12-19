@@ -5,22 +5,25 @@ import math
 import sys
 import types
 
+import httpx
 import numpy as np
 import pytest
+from safetensors.numpy import save_file
 
 from src.crisis import features as features_mod
 from src.crisis import train as train_mod
 from src.crisis.features import (
     DEFAULT_ADAPTER,
     DEFAULT_MODEL,
+    build_probe_request_payload,
     clean_filter_indices,
-    collate_padded,
-    forward_last_token_logits,
     iter_batches,
+    parse_completion_response,
     parse_layers_spec,
     sample_indices,
     save_features_npz,
     select_record_indices,
+    validate_extracted,
 )
 from src.crisis.probe import ProbeArtifact
 from src.crisis.train import (
@@ -103,67 +106,46 @@ def test_parse_layers_spec_and_sampling_and_batching_helpers():
         list(iter_batches([1], 0))
 
 
-class _FakeModel:
-    def __init__(self, supported_kwargs):
-        self.supported_kwargs = set(supported_kwargs)
-        self.calls = []
-
-    def __call__(self, **kwargs):
-        self.calls.append(dict(kwargs))
-        if set(kwargs) - self.supported_kwargs:
-            unknown = sorted(set(kwargs) - self.supported_kwargs)
-            raise TypeError(f"unexpected keyword arguments: {unknown}")
-        return "output"
-
-
-def test_forward_last_token_logits_selects_supported_kwarg_and_keeps_hidden_state_flags():
-    base_kwargs = {
-        "input_ids": [1, 2],
-        "attention_mask": [1, 1],
-        "position_ids": [0, 1],
-        "output_hidden_states": True,
-        "use_cache": False,
+def test_probe_request_payload_and_response_parsing_helpers():
+    payload = build_probe_request_payload("served-model", [1, 2, 3], "/tmp/x.safetensors")
+    assert payload == {
+        "model": "served-model",
+        "prompt": [1, 2, 3],
+        "max_tokens": 1,
+        "temperature": 0.0,
+        "stream": False,
+        "kv_transfer_params": {"hidden_states_path": "/tmp/x.safetensors"},
     }
-    common = set(base_kwargs)
-
-    model = _FakeModel(common | {"logits_to_keep"})
-    assert forward_last_token_logits(model, **base_kwargs) == "output"
-    assert len(model.calls) == 1
-    assert model.calls[0]["logits_to_keep"] == 1
-    assert "num_logits_to_keep" not in model.calls[0]
-    assert model.calls[0]["output_hidden_states"] is True
-    assert model.calls[0]["use_cache"] is False
-
-    model = _FakeModel(common | {"num_logits_to_keep"})
-    assert forward_last_token_logits(model, **base_kwargs) == "output"
-    assert len(model.calls) == 2
-    assert model.calls[0]["logits_to_keep"] == 1
-    assert "num_logits_to_keep" not in model.calls[0]
-    assert "logits_to_keep" not in model.calls[1]
-    assert model.calls[1]["num_logits_to_keep"] == 1
-    assert model.calls[1]["output_hidden_states"] is True
-    assert model.calls[1]["use_cache"] is False
-
-    model = _FakeModel(common)
-    assert forward_last_token_logits(model, **base_kwargs) == "output"
-    assert len(model.calls) == 3
-    for call in model.calls:
-        assert call["output_hidden_states"] is True
-        assert call["use_cache"] is False
-    assert "logits_to_keep" not in model.calls[2]
-    assert "num_logits_to_keep" not in model.calls[2]
-
-
-def test_collate_padded_left_pads_preserves_final_token_and_mask():
-    input_ids, attention_mask, valid_last = collate_padded([[1, 2, 3], [4, 5]], pad_id=0)
-    assert input_ids == [[1, 2, 3], [0, 4, 5]]
-    assert attention_mask == [[1, 1, 1], [0, 1, 1]]
-    assert valid_last == [True, True]
-    for row, original in zip(input_ids, [[1, 2, 3], [4, 5]]):
-        assert row[-1] == original[-1]
-    assert collate_padded([], pad_id=0) == ([], [], [])
     with pytest.raises(ValueError):
-        collate_padded([[1], []], pad_id=0)
+        build_probe_request_payload("served-model", [], "/tmp/x.safetensors")
+
+    assert (
+        parse_completion_response(
+            {"kv_transfer_params": {"hidden_states_path": "/returned.safetensors"}},
+            "/fallback.safetensors",
+        )
+        == "/returned.safetensors"
+    )
+    assert parse_completion_response({"kv_transfer_params": {}}, "/fallback") == "/fallback"
+    assert parse_completion_response({}, "/fallback") == "/fallback"
+    assert parse_completion_response({"kv_transfer_params": None}, "/fallback") == "/fallback"
+
+
+def test_validate_extracted_checks_tokens_and_shapes_and_returns_last_token():
+    hidden = np.arange(3 * 1 * 4, dtype=np.float32).reshape(3, 1, 4)
+    features = validate_extracted([1, 2, 3], hidden, [1, 2, 3], 1)
+    assert features.dtype == np.float16
+    np.testing.assert_array_equal(features, hidden[-1].astype(np.float16))
+    with pytest.raises(ValueError, match="token_ids"):
+        validate_extracted([1, 2, 4], hidden, [1, 2, 3], 1)
+    with pytest.raises(ValueError, match="token_ids"):
+        validate_extracted([1, 2], hidden, [1, 2, 3], 1)
+    with pytest.raises(ValueError, match="3-D"):
+        validate_extracted([1, 2, 3], hidden[0], [1, 2, 3], 1)
+    with pytest.raises(ValueError, match="layer"):
+        validate_extracted([1, 2, 3], hidden, [1, 2, 3], 2)
+    with pytest.raises(ValueError, match="prompt"):
+        validate_extracted([1, 2, 3], hidden[:2], [1, 2, 3], 1)
 
 
 def test_save_features_npz_includes_record_indices_and_roundtrips(tmp_path):
@@ -594,65 +576,240 @@ def test_train_main_selects_cradle_auprc_layer_calibrates_threshold_and_saves_ar
     assert artifact.meta["target_fpr"] == pytest.approx(0.01)
 
 
-def test_load_model_and_tokenizer_passes_revision_kwargs_only_when_non_empty(monkeypatch):
+def test_load_tokenizer_passes_revision_kwargs_only_when_non_empty(monkeypatch):
     calls = []
-
-    class FakeTokenizer:
-        pad_token_id = 0
-        eos_token_id = 1
-        padding_side = "right"
-
-    class FakeModel:
-        def eval(self):
-            return self
-
-        def to(self, device):
-            self.device = device
-            return self
-
-    fake_transformers = types.ModuleType("transformers")
-    fake_peft = types.ModuleType("peft")
 
     class AutoTokenizer:
         @staticmethod
         def from_pretrained(name, **kwargs):
-            calls.append(("tokenizer", name, kwargs))
-            return FakeTokenizer()
+            calls.append((name, kwargs))
+            return object()
 
-    class AutoModelForCausalLM:
-        @staticmethod
-        def from_pretrained(name, **kwargs):
-            calls.append(("base", name, kwargs))
-            return FakeModel()
-
-    class PeftModel:
-        @staticmethod
-        def from_pretrained(base, adapter_name, **kwargs):
-            calls.append(("adapter", adapter_name, kwargs))
-            return base
-
+    fake_transformers = types.ModuleType("transformers")
     fake_transformers.AutoTokenizer = AutoTokenizer
-    fake_transformers.AutoModelForCausalLM = AutoModelForCausalLM
-    fake_peft.PeftModel = PeftModel
     monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
-    monkeypatch.setitem(sys.modules, "peft", fake_peft)
 
-    features_mod.load_model_and_tokenizer(
-        "base-model",
-        "adapter-model",
-        "cpu",
-        model_revision="mrev",
-        adapter_revision="arev",
+    features_mod.load_tokenizer("tokenizer-name", model_revision="mrev")
+    features_mod.load_tokenizer("tokenizer-name")
+    assert calls == [
+        ("tokenizer-name", {"revision": "mrev"}),
+        ("tokenizer-name", {}),
+    ]
+
+
+class _FakeTokenizer:
+    def __init__(self, mapping):
+        self.mapping = mapping
+
+    def apply_chat_template(self, messages, **kwargs):
+        return messages[-1]["content"]
+
+    def __call__(self, text, add_special_tokens=False):
+        return {"input_ids": list(self.mapping[text])}
+
+
+def _write_extracted_hidden(path, token_ids, hidden):
+    save_file(
+        {
+            "token_ids": np.asarray(token_ids, dtype=np.int64),
+            "hidden_states": np.asarray(hidden, dtype=np.float32),
+        },
+        str(path),
     )
-    assert calls[0] == ("tokenizer", "base-model", {"revision": "mrev"})
-    assert calls[1][0] == "base" and calls[1][2]["revision"] == "mrev"
-    assert calls[2] == ("adapter", "adapter-model", {"revision": "arev"})
 
-    calls.clear()
-    features_mod.load_model_and_tokenizer("base-model", "adapter-model", "cpu")
-    assert "revision" not in calls[0][2]
-    assert "revision" not in calls[1][2]
-    assert calls[2][2] == {}
+
+def test_extract_dataset_posts_probe_payload_aligns_records_and_cleans_files(tmp_path):
+    records = [
+        _record("r0", content="zero", dialogue_id=0, label=0),
+        _record("r1", content="one", dialogue_id=0, label=1),
+        _record("r2", content="two", dialogue_id=0, label=0),
+        _record("r3", content="three", dialogue_id=1, label=0),
+    ]
+    tokenizer = _FakeTokenizer({"one": [11, 12], "three": [31, 32, 33]})
+    requests = []
+
+    def handler(request):
+        body = json.loads(request.content.decode("utf-8"))
+        requests.append((str(request.url), body))
+        path = body["kv_transfer_params"]["hidden_states_path"]
+        prompt = np.asarray(body["prompt"], dtype=np.int64)
+        hidden = np.full((prompt.size, 1, 4), float(prompt[0]), dtype=np.float32)
+        _write_extracted_hidden(path, prompt, hidden)
+        return httpx.Response(200, json={"kv_transfer_params": {"hidden_states_path": path}})
+
+    hidden_dir = tmp_path / "hidden"
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        hidden, layers, record_indices = features_mod.extract_dataset(
+            client,
+            tokenizer,
+            records,
+            dataset_name="cradle_train",
+            layers_spec=[18],
+            limit=0,
+            seed=42,
+            record_filter="clean",
+            max_tokens=64,
+            model="served-model",
+            hidden_dir=str(hidden_dir),
+            vllm_url="http://vllm.local/",
+            timeout_s=2.0,
+        )
+    assert len(requests) == 2
+    url, body = requests[0]
+    assert url == "http://vllm.local/v1/completions"
+    assert body["model"] == "served-model"
+    assert body["prompt"] == [11, 12]
+    assert body["max_tokens"] == 1
+    assert body["temperature"] == 0.0
+    assert body["stream"] is False
+    assert body["kv_transfer_params"]["hidden_states_path"].endswith(".safetensors")
+    assert requests[1][1]["prompt"] == [31, 32, 33]
+    assert layers.tolist() == [18]
+    assert record_indices.tolist() == [1, 3]
+    assert hidden.shape == (2, 1, 4)
+    assert hidden.dtype == np.float16
+    assert np.all(hidden[0, 0] == 11.0)
+    assert np.all(hidden[1, 0] == 31.0)
+    assert list(hidden_dir.iterdir()) == []
+
+
+def test_extract_dataset_cleans_requested_and_returned_hidden_paths(tmp_path):
+    records = [_record("r1", content="one")]
+    tokenizer = _FakeTokenizer({"one": [11]})
+
+    def handler(request):
+        body = json.loads(request.content.decode("utf-8"))
+        requested = body["kv_transfer_params"]["hidden_states_path"]
+        returned = requested[: -len(".safetensors")] + ".returned.safetensors"
+        _write_extracted_hidden(requested, [1], np.ones((1, 1, 2)))
+        _write_extracted_hidden(returned, body["prompt"], np.full((1, 1, 2), 7.0))
+        return httpx.Response(200, json={"kv_transfer_params": {"hidden_states_path": returned}})
+
+    hidden_dir = tmp_path / "hidden"
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        hidden, layers, record_indices = features_mod.extract_dataset(
+            client,
+            tokenizer,
+            records,
+            dataset_name="tiny",
+            layers_spec=[18],
+            limit=0,
+            seed=42,
+            record_filter="all",
+            max_tokens=64,
+            model="served-model",
+            hidden_dir=str(hidden_dir),
+            vllm_url="http://vllm.local",
+            timeout_s=2.0,
+        )
+    assert hidden.shape == (1, 1, 2)
+    assert np.all(hidden == 7.0)
+    assert layers.tolist() == [18]
+    assert record_indices.tolist() == [0]
+    assert list(hidden_dir.iterdir()) == []
+
+
+def test_extract_dataset_raises_on_token_mismatch_and_cleans_up(tmp_path):
+    records = [_record("bad-rec", content="one")]
+    tokenizer = _FakeTokenizer({"one": [11, 12]})
+
+    def handler(request):
+        body = json.loads(request.content.decode("utf-8"))
+        path = body["kv_transfer_params"]["hidden_states_path"]
+        _write_extracted_hidden(path, [11, 99], np.ones((2, 1, 4)))
+        return httpx.Response(200, json={})
+
+    hidden_dir = tmp_path / "hidden"
+    with (
+        httpx.Client(transport=httpx.MockTransport(handler)) as client,
+        pytest.raises(ValueError) as excinfo,
+    ):
+        features_mod.extract_dataset(
+            client,
+            tokenizer,
+            records,
+            dataset_name="cradle_test",
+            layers_spec=[18],
+            limit=0,
+            seed=42,
+            record_filter="all",
+            max_tokens=64,
+            model="served-model",
+            hidden_dir=str(hidden_dir),
+            vllm_url="http://vllm.local",
+            timeout_s=2.0,
+        )
+    message = str(excinfo.value)
+    assert "cradle_test" in message
+    assert "bad-rec" in message
+    assert "token_ids" in message
+    assert list(hidden_dir.iterdir()) == []
+
+
+def test_extract_dataset_rejects_wrong_layer_count_and_cleans_up(tmp_path):
+    records = [_record("r1", content="one")]
+    tokenizer = _FakeTokenizer({"one": [11, 12]})
+
+    def handler(request):
+        body = json.loads(request.content.decode("utf-8"))
+        path = body["kv_transfer_params"]["hidden_states_path"]
+        _write_extracted_hidden(path, body["prompt"], np.ones((2, 2, 4)))
+        return httpx.Response(200, json={})
+
+    hidden_dir = tmp_path / "hidden"
+    with (
+        httpx.Client(transport=httpx.MockTransport(handler)) as client,
+        pytest.raises(ValueError, match="layer"),
+    ):
+        features_mod.extract_dataset(
+            client,
+            tokenizer,
+            records,
+            dataset_name="tiny",
+            layers_spec=[18],
+            limit=0,
+            seed=42,
+            record_filter="all",
+            max_tokens=64,
+            model="served-model",
+            hidden_dir=str(hidden_dir),
+            vllm_url="http://vllm.local",
+            timeout_s=2.0,
+        )
+    assert list(hidden_dir.iterdir()) == []
+
+
+def test_extract_dataset_cleans_up_on_http_error(tmp_path):
+    records = [_record("r1", content="one")]
+    tokenizer = _FakeTokenizer({"one": [11, 12]})
+
+    def handler(request):
+        body = json.loads(request.content.decode("utf-8"))
+        path = body["kv_transfer_params"]["hidden_states_path"]
+        _write_extracted_hidden(path, body["prompt"], np.ones((2, 1, 4)))
+        return httpx.Response(500, json={"error": "boom"})
+
+    hidden_dir = tmp_path / "hidden"
+    with (
+        httpx.Client(transport=httpx.MockTransport(handler)) as client,
+        pytest.raises(httpx.HTTPStatusError),
+    ):
+        features_mod.extract_dataset(
+            client,
+            tokenizer,
+            records,
+            dataset_name="tiny",
+            layers_spec=[18],
+            limit=0,
+            seed=42,
+            record_filter="all",
+            max_tokens=64,
+            model="served-model",
+            hidden_dir=str(hidden_dir),
+            vllm_url="http://vllm.local",
+            timeout_s=2.0,
+        )
+    assert list(hidden_dir.iterdir()) == []
 
 
 def test_resolve_feature_provenance_checks_names_and_handles_missing_metadata():
@@ -837,7 +994,7 @@ def test_train_main_audit_counts_with_clean_filtered_feature_subset(tmp_path):
     assert val_counts["cradle_val_used_rows"] == 6
 
 
-def test_features_main_default_batch_size_is_one_and_flag_still_works(tmp_path, monkeypatch):
+def test_features_main_writes_metadata_and_passes_vllm_args(tmp_path, monkeypatch):
     records_dir = tmp_path / "records"
     records_dir.mkdir()
     _write_jsonl(
@@ -845,38 +1002,87 @@ def test_features_main_default_batch_size_is_one_and_flag_still_works(tmp_path, 
         [_record("tiny-0", split="test", label=0)],
     )
     out_dir = tmp_path / "out"
+    hidden_dir = tmp_path / "hidden"
     captured = {}
 
+    class FakeClient:
+        def __init__(self, **kwargs):
+            captured["client_kwargs"] = kwargs
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(features_mod.httpx, "Client", FakeClient)
     monkeypatch.setattr(
         features_mod,
-        "load_model_and_tokenizer",
-        lambda *args, **kwargs: (object(), object()),
+        "load_tokenizer",
+        lambda name, model_revision="": captured.setdefault("tokenizer", (name, model_revision))
+        and object(),
     )
 
-    def fake_extract(model, tokenizer, records, **kwargs):
-        captured["batch_size"] = kwargs["batch_size"]
+    def fake_extract(client, tokenizer, records, **kwargs):
+        captured["extract"] = kwargs
         return (
             np.zeros((1, 1, 2), dtype=np.float16),
-            np.asarray([7], dtype=np.int64),
+            np.asarray([18], dtype=np.int64),
             np.asarray([0], dtype=np.int64),
         )
 
     monkeypatch.setattr(features_mod, "extract_dataset", fake_extract)
-    base_args = [
-        "--datasets",
-        "tiny",
-        "--records-dir",
-        str(records_dir),
-        "--out-dir",
-        str(out_dir),
-        "--layers",
-        "7",
-        "--max-tokens",
-        "128",
-    ]
-    features_mod.main(base_args)
-    assert captured["batch_size"] == 1
-    features_mod.main(base_args + ["--batch-size", "4"])
-    assert captured["batch_size"] == 4
-    with pytest.raises(ValueError):
-        features_mod.main(base_args + ["--batch-size", "0"])
+    features_mod.main(
+        [
+            "--datasets",
+            "tiny",
+            "--records-dir",
+            str(records_dir),
+            "--out-dir",
+            str(out_dir),
+            "--hidden-dir",
+            str(hidden_dir),
+            "--layers",
+            "18",
+            "--max-tokens",
+            "128",
+            "--model",
+            "served-model",
+            "--tokenizer",
+            "tok/name",
+            "--vllm-url",
+            "http://127.0.0.1:9999",
+            "--model-revision",
+            "mrev",
+            "--adapter-revision",
+            "arev",
+            "--timeout-s",
+            "5",
+        ]
+    )
+    assert captured["client_kwargs"] == {"timeout": 5.0}
+    assert captured["tokenizer"] == ("tok/name", "mrev")
+    extract_kwargs = captured["extract"]
+    assert extract_kwargs["dataset_name"] == "tiny"
+    assert extract_kwargs["layers_spec"] == [18]
+    assert extract_kwargs["max_tokens"] == 128
+    assert extract_kwargs["model"] == "served-model"
+    assert extract_kwargs["hidden_dir"] == str(hidden_dir)
+    assert extract_kwargs["vllm_url"] == "http://127.0.0.1:9999"
+    assert extract_kwargs["timeout_s"] == 5.0
+    assert extract_kwargs["record_filter"] == "all"
+    with np.load(out_dir / "tiny.npz", allow_pickle=False) as data:
+        assert set(data.files) == {"hidden", "layers", "n", "record_indices", "meta_json"}
+        assert data["layers"].tolist() == [18]
+        assert data["record_indices"].tolist() == [0]
+        assert int(data["n"]) == 1
+        meta = json.loads(str(data["meta_json"].item()))
+    assert meta["model"] == DEFAULT_MODEL
+    assert meta["adapter"] == DEFAULT_ADAPTER
+    assert meta["model_revision"] == "mrev"
+    assert meta["adapter_revision"] == "arev"
+    assert meta["max_tokens"] == 128
+    assert meta["format_version"] == 1
+    assert meta["extraction_backend"] == "vllm_extract_hidden_states"
+    assert meta["served_model"] == "served-model"
+    assert meta["layers"] == [18]
