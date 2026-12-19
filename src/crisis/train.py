@@ -394,10 +394,17 @@ def resolve_feature_provenance(splits, model_revision, adapter_revision):
             raise ValueError(
                 f"{name}: unsupported feature format_version " f"{meta.get('format_version')!r}"
             )
+        for key in ("model_revision", "adapter_revision"):
+            value = meta.get(key)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(
+                    f"{name}: feature metadata has empty {key}; extraction must pin "
+                    "revisions via --model-revision/--adapter-revision"
+                )
         feature_metas[name] = meta
 
     def resolve(key, cli_value, label):
-        values = {str(meta.get(key)) for meta in feature_metas.values() if str(meta.get(key) or "")}
+        values = {str(meta[key]) for meta in feature_metas.values()}
         if len(values) > 1:
             raise ValueError(f"inconsistent feature metadata {label}: {sorted(values)}")
         feature_value = next(iter(values), "")

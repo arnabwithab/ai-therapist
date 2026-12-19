@@ -42,9 +42,9 @@ Stack: sidecar :8002 + vLLM :8000 (`Qwen/Qwen3-1.7B` + LoRA, `--gpu-memory-utili
 - `uv run pytest -q`: 385 passed, 1 skipped (includes F029 unit tests: data/format, probe artifact, router modes/fail-open/env, sidecar, routes, train/eval metrics).
 - `make style`: black + ruff clean.
 
-## Remote runtime state
+## Remote runtime state (as of verification time, 2026-12-19)
 
-Currently running on `cselab11-41` (loopback only; tunnel if needed):
+Running on `cselab11-41` (loopback only; tunnel if needed):
 - scorer `127.0.0.1:8002` — `make crisis-score-server` equivalent using `models/crisis_probe/probe.npz`
 - vLLM `127.0.0.1:8000` — `make model-server-crisis` settings (GPU util 0.65)
 - backend `127.0.0.1:8001` — `CRISIS_ROUTER=enforce CRISIS_SCORER_URL=http://127.0.0.1:8002 THERAPIST_DB=data/therapist.db`

@@ -968,6 +968,9 @@ def test_main_end_to_end_report_json_markdown_and_baseline_clean_mask(tmp_path):
 
     markdown = out_md.read_text()
     assert markdown == render_markdown(report)
+    assert "CK+" not in markdown
+    assert markdown.endswith("\n")
+    assert not markdown.endswith("\n\n")
     for needle in (
         "# Crisis probe held-out evaluation report",
         "## Methodology",
@@ -981,7 +984,6 @@ def test_main_end_to_end_report_json_markdown_and_baseline_clean_mask(tmp_path):
         "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
         "3e40a244312516ed8cd8da4d0c29d87c1c2fe6a9",
         "P083",
-        "CK+",
         "listener-labeled anomalies",
         "drop <=2-char tweets and conflicting-label duplicates",
         "Dialogue-level FPR inflation",

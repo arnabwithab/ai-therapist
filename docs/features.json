@@ -1102,7 +1102,7 @@
       "subtasks": [
         {
           "id": "F029-1",
-          "name": "Dataset pipeline: ICON Hinglish + CRADLE-Dialogue (+ optional PsySUICIDE) parsed to unified JSONL schema; frozen culture probes held out; dedup/leakage checks",
+          "name": "Dataset pipeline: ICON Hinglish + CRADLE-Dialogue parsed to unified JSONL schema (PsySUICIDE optional, not needed); frozen culture probes held out; dedup/leakage checks",
           "status": "completed"
         },
         {
@@ -1112,7 +1112,7 @@
         },
         {
           "id": "F029-3",
-          "name": "Probe training + calibration: per-layer linear probe selection on train folds, saved artifact (weights, layer, threshold, model/adapter revision hashes) under models/crisis_probe/",
+          "name": "Probe training + calibration: per-layer linear probe selection on CRADLE validation split, saved artifact (weights, layer, threshold, model/adapter revision hashes) under models/crisis_probe/",
           "status": "completed"
         },
         {

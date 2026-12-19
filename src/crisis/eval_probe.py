@@ -1338,15 +1338,11 @@ def render_markdown(report):
         f"included in the {_num(crisis_n)}-probe crisis recall."
     )
     add(
-        "- CK+: duplicate/leakage notes: CK+ data was not independently deduplicated against "
-        "training sources; duplicate/leakage across datasets remains a caveat."
-    )
-    add(
         "- Layer selection and threshold calibration use validation splits only; held-out test "
         "splits and frozen probes were never used for fitting, selection, or thresholding."
     )
     add()
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines).rstrip("\n") + "\n"
 
 
 def _write_json(path, payload):

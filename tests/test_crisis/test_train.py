@@ -675,6 +675,16 @@ def test_resolve_feature_provenance_checks_names_and_handles_missing_metadata():
     assert resolve_feature_provenance(
         {"cradle_train": {"meta": meta}}, "feat-mrev", "feat-arev"
     ) == ("feat-mrev", "feat-arev")
+    assert resolve_feature_provenance(
+        {"cradle_train": {"meta": None}}, PINNED_MODEL_REVISION, PINNED_ADAPTER_REVISION
+    ) == (PINNED_MODEL_REVISION, PINNED_ADAPTER_REVISION)
+    for key in ("model_revision", "adapter_revision"):
+        for empty in ("", "   ", None):
+            bad_meta = {**meta, key: empty}
+            if empty is None:
+                bad_meta.pop(key)
+            with pytest.raises(ValueError, match="must pin revisions"):
+                resolve_feature_provenance({"cradle_train": {"meta": bad_meta}}, "", "")
     with pytest.raises(ValueError, match="feature model"):
         resolve_feature_provenance(
             {"cradle_train": {"meta": {**meta, "model": "other/model"}}}, "", ""
