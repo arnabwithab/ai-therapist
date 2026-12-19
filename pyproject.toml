@@ -6,10 +6,13 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "chromadb>=1.0.0",
-    "fastapi>=0.143.1",
+    # vLLM 0.23.0 (hidden-state extraction fix) caps fastapi <0.137; our routes use stable APIs.
+    "fastapi>=0.133.0,<0.137.0",
     "httpx>=0.28.1",
     "huggingface-hub>=0.36.2",
+    "safetensors>=0.4.0",
     "sentence-transformers>=3.0.0",
+    "transformers>=4.56.0",
     "uvicorn>=0.54.0",
 ]
 
@@ -21,13 +24,12 @@ dev = [
 ]
 serving = [
     # GPU model server only; kept out of dev/CI. Installed on demand by `make model-server`.
-    # Pinned: 0.22.x is the verified version for our base + LoRA serve path
-    # (eval gens F017-11+ ran against it); newer vLLM removed in-tree GGUF entirely.
-    "vllm==0.22.1",
+    # 0.23.0 is the first release with vLLM PR #43805 hidden-states extraction
+    # improvements (chunked prefill + per-request hidden_states_path).
+    "vllm==0.23.0",
 ]
 crisis = [
-    # F029 probe pipeline (hidden-state extraction needs torch/transformers from `serving`).
-    "peft>=0.17.0",
+    # F029 data + probe training/eval (vLLM runs extraction; tokenizer/transformers are main deps).
     "pyarrow>=18.0.0",
     "scikit-learn>=1.5.0",
 ]
