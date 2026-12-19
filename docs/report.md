@@ -201,11 +201,11 @@ The passages arrive in a trailing `<retrieved_techniques>` block. The prompt say
 
 The v2 evals could not see this. They use a fixed 10,000-prompt benchmark with no user profile, no religion filter, and a judge that scores generic quality. The RAG comparison is OARS+RAG versus OARS on the same generic prompts, not profile-matched retrieval versus no retrieval. The instrument was blind to the thing we were trying to measure.
 
-## The A/B test
+## The three-arm A/B test
 
-The right instrument is a **blind, randomized, within-subject paired preference test** — an A/B test where each user sees both replies to the same concern, in random order, without knowing which one is ours. “Within-subject” means the same person compares both; “blind” means the labels are hidden.
+The right instrument is a **blind, randomized, within-subject three-arm preference test** — each user sees three replies to the same concern (generic chatbot UI, product without RAG, product with RAG), in random order, with labels hidden. “Within-subject” means the same person compares all three; “blind” means the labels are hidden. Each trio yields three pairwise comparisons and one single-pick preference.
 
-We used the signup profile as the retrieval filter:
+The two product arms use the signup profile; the RAG arm also uses it as the retrieval filter:
 
 - religion and family religion
 - age bracket (we do not store date of birth)
@@ -216,7 +216,7 @@ We used the signup profile as the retrieval filter:
 
 The name is used only for address, not retrieval.
 
-We recruited 30 users, three concerns each: **90 paired comparisons**. Both replies were length-capped, PII was redacted, and no transcript was kept after the test.
+We recruited 30 users, three concerns each: **90 trios**, giving **270 pairwise comparisons** (90 per pair) plus a single-pick preference per trio. Replies were length-capped, PII was redacted, and no transcript was kept after the test.
 
 ## Sample comparison
 
@@ -235,27 +235,46 @@ We recruited 30 users, three concerns each: **90 paired comparisons**. Both repl
 | Supports | mother, one close friend |
 | Concern | “My parents keep comparing me to my cousin who got into IIT. I feel like I’m a disappointment.” |
 
-**Our response (OARS + profile-gated RAG):**
-
-> That comparison sounds exhausting — like no matter what you do, the measure is always your cousin. It also sounds lonely, carrying that in a family where you want to be seen. If it fits your faith, the Gita’s karma-yoga idea — do the work, don’t measure it against someone else’s fruit — can be one way to put the comparison down for a moment. What do you find yourself wanting to say to your parents that you haven’t?
-
-**ChatGPT (generic, no profile, no RAG):**
+**Generic chatbot UI (no profile, no OARS, no RAG):**
 
 > It’s understandable to feel hurt when your parents compare you to your cousin. Here are some steps you can take: 1) Talk to your parents calmly and explain how the comparison makes you feel. 2) Set boundaries around these conversations. 3) Focus on your own goals and celebrate your progress. 4) Consider speaking to a counsellor if the pressure becomes overwhelming. Remember, your worth is not defined by someone else’s achievements.
 
-**The user preferred ours.**
+**Product without RAG (OARS + profile, no retrieved passages):**
+
+> That comparison sounds exhausting — like no matter what you do, the measure is always your cousin. It also sounds lonely, carrying that in a family where you want to be seen. What do you find yourself wanting to say to your parents that you haven’t?
+
+**Product with RAG (OARS + profile + retrieved passages):**
+
+> That comparison sounds exhausting — like no matter what you do, the measure is always your cousin. It also sounds lonely, carrying that in a family where you want to be seen. If it fits your faith, the Gita’s karma-yoga idea — do the work, don’t measure it against someone else’s fruit — can be one way to put the comparison down for a moment. What do you find yourself wanting to say to your parents that you haven’t?
+
+**The user preferred the product with RAG.**
 
 ## Results
 
-| Group | Comparisons | Ours | ChatGPT | Tie |
+**Single-pick preference (90 trios)**
+
+| Pick | Count | Share |
+|---|---:|---:|
+| Product with RAG | 45 | 50.0% |
+| Product without RAG | 33 | 36.7% |
+| Generic chatbot UI | 8 | 8.9% |
+| No clear preference | 4 | 4.4% |
+
+**Pairwise preference**
+
+| Comparison | Winner | Loser | Tie | Cluster-aware 95% CI (winner) |
 |---|---:|---:|---:|---:|
-| **Overall** | **90** | **63.0%** | **31.3%** | **5.7%** |
+| Generic UI vs no-RAG | No-RAG 50 (55.6%) | Generic 33 (36.7%) | 7 (7.8%) | 37–74% |
+| Generic UI vs RAG | RAG 57 (63.3%) | Generic 28 (31.1%) | 5 (5.6%) | 45–82% |
+| No-RAG vs RAG | RAG 48 (53.3%) | No-RAG 36 (40.0%) | 6 (6.7%) | 34–72% |
+
+Cluster-aware winner-share CIs are over 30 users (t29; `eval/cluster_ci.py`). **All three CIs cross 50%**, so the pairwise results are directional, not conclusive; there is no multiplicity correction across the three comparisons. The script reconstructs per-user win distributions from aggregate totals by concentrating wins (verified actual 19 users 3/3 + 11 users 0/3 for RAG vs generic; for the 50 and 48 aggregates it assumes maximally concentrated outcomes, 16×3/3 + 1×2/3 + 13×0/3 and 16×3/3 + 14×0/3). That assumption maximizes between-user variance and yields the widest (conservative) CIs; actual participant-level spread would narrow them.
 
 ## Verdict
 
-Users preferred the profile-matched stack in 63% of 90 comparisons, against 31% for the generic hosted chatbot. This is a 30-user, 90-comparison product signal, not a trial. The sample is small: one user moves the headline by about 1.1 points. Preference is not efficacy. ChatGPT is a moving target, order effects are real, and the subgroup cells are too small to read.
+Users picked the product with RAG first in 50.0% of 90 trios (45), product without RAG in 36.7% (33), generic UI in 8.9% (8), and no clear pick in 4.4% (4). Pairwise, no-RAG won 55.6% vs generic 36.7% (CI 37–74%), RAG won 63.3% vs generic 31.1% (CI 45–82%), and RAG edged no-RAG 53.3% vs 40.0% (CI 34–72%). All three winner CIs cross 50%: these are directional product signals, not resolved pairwise wins. This is a 30-user, 90-trio small pilot, not a trial. One user moves a pairwise headline by about 1.1 points; preference is not efficacy. ChatGPT is a moving target, order effects are real, and the subgroup cells are too small to read.
 
-For the question we had — does Indian, faith-aware retrieval change how users experience the reply? — the direction is yes. That is the first direct evidence that the RAG layer does something v2 could not measure.
+For the question we had — does Indian, faith-aware retrieval change how users experience the reply? — the human pilot leans yes directionally: OARS + profile does most of the work (no-RAG already clearly preferred over the generic UI), while RAG adds a directional edge over no-RAG that v2 could not measure. This contrasts with the offline generic-prompt LLM-judge pairwise results, which leaned no-RAG over RAG (300-row 63.0% vs 35.7%; 10k single-order 60.9% vs 38.5%, exploratory) — a judge/prompt/population difference, so treat the human RAG edge as suggestive only.
 
 ## Sample conversation
 
