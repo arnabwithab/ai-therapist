@@ -52,7 +52,7 @@ ai-therapist/
 │   ├── evals.md / evals-v2.md / evals-v2-results.md
 │   ├── prompt.md
 │   ├── citations.md
-│   ├── paper.md            # IEEE TAI paper guide — read first for any manuscript work
+│   ├── paper.md            # IJCAI 2027 AI4SG paper guide — read first for any manuscript work
 │   └── report.md
 ├── chroma/              # Chroma persist dir (gitignored, rebuilt via make ingest)
 ├── Makefile

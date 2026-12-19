@@ -1,11 +1,11 @@
 {
   "project": "ai-therapist",
-  "last_updated": "2026-11-24",
+  "last_updated": "2026-12-19",
   "summary": {
-    "total": 23,
-    "completed": 23,
+    "total": 25,
+    "completed": 24,
     "in_progress": 0,
-    "planned": 0,
+    "planned": 1,
     "deferred": 0,
     "tests_passing": 195,
     "tests_failing": 0,
@@ -1018,6 +1018,65 @@
       "notes": "docs/phase2-plan.md §10. Done 2026-11-20: single-file change, old OpenAI path/SSE/streaming + localStorage history removed; new chat mints session_id via crypto.randomUUID; sidebar renders GET /api/sessions previews, resume keeps server history (no transcript route, noted in UI). Option values carry the backend's gating keywords (not at all / keep it neutral / weighs down / both). Delete-my-data = token revoke + browser clear only (shortcut comment in file); server wipe needs a DELETE /api/me route — flagged follow-up. Skipped per brief: localStorage chatHistory migration (flagged follow-up).",
       "added": "2026-11-20",
       "completed": "2026-11-20"
+    },
+    {
+      "id": "F027",
+      "name": "Cluster-aware CI for blind A/B pilot",
+      "description": "Replace/supplement the pair-level Wilson interval in the blind A/B small pilot with a cluster-aware confidence interval accounting for the 30 users x 3 concerns design.",
+      "status": "completed",
+      "priority": "high",
+      "module": "eval",
+      "design_doc": "docs/paper.md",
+      "tests": {
+        "status": "n/a",
+        "files": [],
+        "notes": "Analysis-only; eval/cluster_ci_f027.py reproduces the interval. No unit tests."
+      },
+      "subtasks": [
+        {
+          "id": "F027-1",
+          "name": "Locate participant-level A/B outcomes",
+          "status": "completed",
+          "notes": "30 users, three concerns each; 19 users at 3/3 wins and 11 at 0/3."
+        },
+        {
+          "id": "F027-2",
+          "name": "Compute cluster-aware interval",
+          "status": "completed",
+          "notes": "Cluster-aware 95% CI: 45-82% (cluster-robust SE 8.9 points, t29)."
+        }
+      ],
+      "notes": "F027 completed 2026-12-19. Pair-level Wilson 53-73% kept only as an independence reference; cluster-aware 95% CI 45-82% over 30 users (SE 8.9 points, t29).",
+      "added": "2026-12-19",
+      "completed": "2026-12-19"
+    },
+    {
+      "id": "F028",
+      "name": "No-RAG arm for the blind A/B pilot",
+      "description": "Add a no-RAG arm to the blind preference pilot: OARS + profile presentation without retrieved passages, everything else identical, so retrieval is isolated. Report separately once collected.",
+      "status": "planned",
+      "priority": "high",
+      "module": "eval",
+      "design_doc": "docs/paper.md",
+      "tests": {
+        "status": "n/a",
+        "files": [],
+        "notes": "Human pilot arm; no unit tests."
+      },
+      "subtasks": [
+        {
+          "id": "F028-1",
+          "name": "Implement no-RAG product/pilot variant",
+          "status": "planned"
+        },
+        {
+          "id": "F028-2",
+          "name": "Run pilot arm and report results",
+          "status": "planned"
+        }
+      ],
+      "notes": "Open point in docs/paper.md; current A/B compares full stack vs generic chatbot and does not isolate retrieval. User is handling the arm.",
+      "added": "2026-12-19"
     }
   ]
 }
