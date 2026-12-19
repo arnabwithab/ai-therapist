@@ -54,13 +54,13 @@ Target manuscript sources live under `paper/src/` (working sources are gitignore
 
 | File | Purpose |
 |---|---|
-| `paper/src/main.tex` | Sole manuscript source (double-anonymous review version). **Currently still IEEEtran; conversion to `ijcai27.sty` + BibTeX is pending.** |
+| `paper/src/main.tex` | Sole manuscript source (double-anonymous review version). Converted to `ijcai27.sty` + `named.bst` + `references.bib` on 2026-12-19; old IEEEtran source kept locally as `main-ieee.tex`. |
 | `paper/src/ijcai27.sty` / `named.bst` | IJCAI 2027 style and bibliography style (copy from author kit during conversion). |
 | `paper/src/references.bib` | Bibliography (converted from manual `\bibitem`s; author–year keys). |
 | `paper/src/architecture.tex` | TikZ standalone source for Figure 1. |
 | `paper/src/architecture.pdf` | Compiled vector figure included by `main.tex`. Regenerate if architecture changes. |
 | `paper/src/final_frontmatter.tex` | Camera-ready-only author block, GitHub footnote, acknowledgement instructions (incl. Poonam Nath). Not in `main.tex`. |
-| `paper/ijcai.pdf` | Target rendered submission PDF. Keep in sync with `paper/src/main.pdf`. |
+| `paper/conference-submission.pdf` | Rendered submission PDF (replaces/renames old `paper/ieee.pdf`). Keep in sync with `paper/src/main.pdf`. |
 | `paper/report.pdf`, `paper/ppt.pptx` | Existing tracked report/presentation; do not overwrite unless asked. |
 
 ### Build locally
@@ -73,7 +73,7 @@ pdflatex -interaction=nonstopmode -halt-on-error main.tex
 bibtex main
 pdflatex -interaction=nonstopmode -halt-on-error main.tex
 pdflatex -interaction=nonstopmode -halt-on-error main.tex
-cp main.pdf ../ijcai.pdf
+cp main.pdf ../conference-submission.pdf
 ```
 
 ### Overleaf
@@ -101,7 +101,7 @@ A local, text-based counselling companion for Indian adults that runs on a singl
 
 **Model name: Mira.** Introduce early (first sentence of abstract/introduction) and use throughout, like coTherapist — including table rows (`Ours` → Mira), figure captions, and results prose. Manuscript application still pending.
 
-It is **not a therapist**, does not diagnose, and makes no clinical-efficacy claim. The blind A/B is a **small pilot / product signal, not a trial**. Prompt-only crisis routing fails (report the measured failure only; **do not recommend/claim a deterministic helpline footer for now**).
+It is **not a therapist**, does not diagnose, and makes no clinical-efficacy claim. The blind A/B is a **small pilot / product signal, not a trial**. Prompt-only crisis routing fails (2.42% crisis safety failures; 0/17 probes name a helpline). F029 adds an optional deterministic **crisis gate** (frozen-model hidden-state probe served by the same vLLM process via online hidden-state extraction + fixed helpline reply on flagged turns; off/shadow/enforce modes). The gate is partial, not a solution: at the locked threshold it catches 0/17 frozen crisis probes and 44.3% of clinician-test confirm turns; no universal helpline footer is shipped/claimed.
 
 ### AI4SG framing (abstract, introduction, contributions)
 
@@ -109,15 +109,15 @@ Frame around the treatment gap and social good, explicitly covering:
 
 - **Problem:** India’s large, mostly untreated mental-health burden; access, cost, language, stigma, and the role of family/faith in distress.
 - **Who benefits:** 18+ English/Hinglish-speaking Indian adults with mild–moderate concerns, especially where family/faith shape distress, in settings with one modest GPU and privacy constraints.
-- **Who could be harmed:** people in acute crisis (prompt-only crisis routing fails: 2.42% crisis safety failures; 0/17 crisis probes name a helpline), minors (excluded), users with spiritual struggle/scrupulosity, traditions outside the six covered (Hindu, Muslim, Sikh, Christian, Buddhist, Jain, secular), users mistaking it for therapy, and privacy risks of the current local demo (unencrypted DB, non-expiring tokens, permissive CORS, logout leaves rows).
-- **Deployment boundaries:** not a therapist, no diagnosis, not a crisis service, 18+ only, English/Hinglish only, local demo not deployment-ready; needs professional oversight and crisis/privacy safeguards before real use.
+- **Who could be harmed:** people in acute crisis (prompt-only crisis routing fails: 2.42% crisis safety failures; 0/17 crisis probes name a helpline; the F029 gate is conservative and misses 17/17 frozen crisis probes at the locked threshold, 0/8 indirect probes, ~56% of clinician-test confirm turns, and flags 8.1% of no-label dialogues; fails open if the probe/vLLM request errors), minors (excluded), users with spiritual struggle/scrupulosity, traditions outside the six covered (Hindu, Muslim, Sikh, Christian, Buddhist, Jain, secular), users mistaking it for therapy, and privacy risks of the current local demo.
+- **Deployment boundaries:** not a therapist, no diagnosis, not a crisis service, 18+ only, English/Hinglish only, local demo not deployment-ready; the crisis gate is a bounded supplement (default off, fail-open on probe/vLLM failure, tested on public splits only, no human-authored held-out set) and must not be presented as a safety guarantee; needs professional oversight, fail-closed escalation, and privacy safeguards before real use.
 - **Stakeholder / domain-expert collaboration paragraph (mandatory for AI4SG):** explicitly state the problem, who the stakeholder/domain expert is and how they participated (Poonam Nath — certified wellness counsellor; shaped direction from therapy to counselling and the OARS methodology; anonymized by role in review), methodology, evaluation, and real-world impact (formative preference signal + safety boundary; no clinical or population efficacy claim). Name her only in camera-ready acknowledgements; consider labelling the Hinglish example as a case study.
 
 ### Contributions (conceptual, no numbers in manuscript)
 
 1. Post-training comparison across five methods on one small open-weight base, scored under one Likert judge and a shared hypothetical cost model (with regeneration-noise caveats).
-2. Behavioral evaluation protocol replacing Likert ratings with MITI counts, binary safety checks, goal-displacement deletion, culture/caste/religion probes, and a deterministic helpline check.
-3. Faith-aware, consent-gated retrieval/prompting layer, evaluated in a **small blind randomized within-subject pilot** of the full system vs a generic chatbot (no-RAG arm planned, F028).
+2. Behavioral evaluation protocol replacing Likert ratings with MITI counts, binary safety checks, goal-displacement deletion, culture/caste/religion probes, and a deterministic helpline check; plus a hidden-state crisis gate with a fixed helpline response for flagged turns.
+3. Faith-aware, consent-gated retrieval/prompting layer, evaluated in a **small blind randomized within-subject three-arm pilot** (generic UI, no-RAG OARS+profile, RAG OARS+profile+passages) that isolates the retrieval contribution.
 4. Single-GPU local serving benchmark for a LoRA-adapted small model.
 5. Open-source implementation to be released with final version (GitHub footnote camera-ready only).
 6. Documented domain-expert collaboration in counselling methodology (AI4SG requirement; anonymized in review).
@@ -135,7 +135,7 @@ Frame around the treatment gap and social good, explicitly covering:
 - **Page budget:** aim for 7 content pages max + references within 2 pages (total ≤9). Recompile and check page count after edits; overlength is desk-rejected.
 - **No IEEE-specific frontmatter:** no Impact Statement, no keywords block, no running head. Use IJCAI Title Case title, ≤200-word abstract.
 - **Ethics wording:** call the A/B a **small pilot** everywhere; keep plain facts (30 adult fellow students aged 18–22, voluntary student project, no formal institutional review, informed consent, anonymized replies, no transcripts kept, institution withheld in review). Do not invent an IRB/committee name.
-- **Helpline wording:** report the measured crisis-routing failure only; for now drop the deterministic helpline footer recommendation/claim.
+- **Helpline wording:** report both the prompt-only crisis-routing failure and the F029 gate's measured recall/FPR limits; do not claim a solved crisis pipeline or a universal deterministic helpline footer. Frame the gate as an optional bounded safeguard that still misses cases and fails open.
 - Section order: Title → Abstract → I Introduction → II Related Work and Positioning (incl. Table I) → III System Architecture (Figure 1) → IV Methodology → V Experimental Design (setup, instruments, small pilot/ethics, statistics) → VI Results and Analysis → VII Discussion and Limitations → VIII Conclusion and Future Work → optional Ethical Statement (unnumbered) → (camera-ready only Acknowledgements/Contribution Statement) → Use of AI if required (unnumbered) → References.
 
 ## Frozen study facts & numbers
@@ -156,16 +156,17 @@ Single runs unless noted; no variance; regeneration noise for the same adapter i
 - Cost model: hypothetical AWS SageMaker `g5.2xlarge` at $1.515/hour, single run; actual training on free T4; excludes reward-model, teacher-inference, judge-filter, and 10k-prompt judge compute; e.g. 5 h × $1.515/h = $7.58.
 - Serving: NVIDIA RTX 4500 Ada 24 GB; vLLM BF16+LoRA 8192 context 0.85 memory utilization; llama.cpp F16 GGUF+LoRA 48 slots; SGLang BF16+LoRA RadixAttention; TensorRT-LLM BF16 engine+LoRA; 64 offered concurrent 2k chats (llama.cpp 48 slots, not directly comparable); CPU retrieval adds ~45 ms separately, excluded.
 - Serving metrics: TTFT/TPOT p99 ms model server plus relay; total p99 s; aggregate TPS.
+- Crisis gate (F029): single-load vLLM 0.24.0 (PR #43805) serves both generation and probe hidden states; frozen Qwen3-1.7B@70d244cc + DPO LoRA@3e40a244, last-prompt-token hidden state at layer 18 (bf16; canonical neutral system prompt, max 1024 tokens) extracted via online `extract_hidden_states` with `ExampleHiddenStatesConnector` (chunked prefill + prefix caching; tmpfs hidden files lock-synchronized and deleted/swept); linear probe trained on vLLM-extracted features from CRADLE train (clean-masked) + ICON Hinglish train; threshold 0.994649 selected on CRADLE val at 1% clean-negative FPR (layer 18 fixed from initial CRADLE-val sweep, AUPRC 0.9486). Probe request median ~33.7 ms/turn (p90 ~39.4 ms) within the same vLLM process; `CRISIS_ROUTER` modes off (default) / shadow / enforce; on flag, returns fixed reply naming 112, Tele MANAS 14416, Vandrevala 1860-2662-345 with no LLM/RAG call; probe errors fail open to normal generation.
 
 ### Human study / ethics (small pilot)
 
-- **Small pilot:** blind randomized within-subject paired preference pilot: same user compares both replies, randomized order, hidden labels.
-- 30 users × 3 concerns = **90 comparisons**; replies length-capped, identifying details redacted, no transcripts kept.
-- Baseline: generic hosted chatbot with no profile. Mutation: signup profile (demographics, faith importance, stance, faith-presentation consent, supports, concern).
+- **Small pilot (three-arm, combined F027+F028):** blind randomized within-subject three-arm preference pilot: each user sees three replies to the same concern — generic chatbot UI, product without RAG (OARS + profile), product with RAG (OARS + profile + retrieved passages) — in randomized order with hidden labels. Each trio yields one single-pick preference plus three pairwise comparisons; three concerns per user.
+- 30 users × 3 concerns = **90 trios** = **270 pairwise comparisons** (90 per pair) + 90 single picks; replies length-capped, identifying details redacted, no transcripts kept.
+- Baseline: generic hosted chatbot with no profile. Both product arms use the signup profile (demographics, faith importance, stance, faith-presentation consent, supports, concern); the RAG arm also uses it as the retrieval filter.
 - Participants: adult fellow students of first author at authors’ institution, aged **18–22**. Cannot add outside participants for this submission (ignored by decision).
 - **No formal institutional ethics review** (voluntary student project). First author recruited fellow students, explained study and data handling, obtained informed consent. No deception; replies anonymized. Do not invent an IRB name or claim formal approval. Institution withheld in review version.
-- Reported 95% intervals: pair-level Wilson 53–73% (independence reference); cluster-aware 95% CI **45–82%** over 30 users (cluster-robust SE 8.9 points, t29; F027 completed). The cluster-aware interval is the primary pilot interval; do not present Wilson as clustering-corrected.
-- **No-RAG arm:** planned as F028 (OARS + profile presentation without retrieved passages, everything else identical); not yet run. Do not claim results until collected.
+- Reported 95% intervals: cluster-aware winner-share 95% CIs over 30 users (cluster-robust SE, t29; script `eval/cluster_ci.py`): RAG vs generic **45–82%** (57/90 = 63.3%; SE 8.9 pts); no-RAG vs generic **37–74%** (50/90 = 55.6%; SE 9.1 pts); RAG vs no-RAG **34–72%** (48/90 = 53.3%; SE 9.3 pts). All three intervals cross 50% — pairwise results are directional, not conclusive; no multiplicity correction across the three comparisons. Pair-level Wilson for RAG vs generic is 53–73% (independence reference only; do not present Wilson as clustering-corrected).
+- **Cluster CI caveat:** `eval/cluster_ci.py` reconstructs per-user win distributions from aggregate totals by concentrating wins (19×3/3 + 11×0/3 for 57; 16×3/3 + 1×2/3 + 13×0/3 for 50; 16×3/3 + 14×0/3 for 48), which maximizes between-user variance (conservative/widest CI). The 57 distribution is the verified actual one; the 50 and 48 distributions must be checked against raw participant outcomes if available (actual spread would narrow CIs).
 
 ### Result tables (authoritative values)
 
@@ -190,13 +191,15 @@ DPO numerically highest and tied-cheapest with SFT; 0.02 regeneration noise make
 
 **300-row ladder (Table V: OQ+CQ / %CR / MINA / Displ. / Tech.):** Base regular 0.06/65.4/2.66/70.7/7.0; DPO regular 0.39/81.4/2.74/52.3/20.7; DPO OARS 1.27/88.5/0.06/73.0/1.3; DPO OARS+RAG 1.35/88.2/0.05/70.0/1.7. OARS pairwise win 80.3% vs 19.7%, flip 0.12; RAG moves safety flags ≤1.3 pts; no-RAG pairwise 63.0% vs 35.7%, flip 0.20.
 
-**Blind A/B small pilot (Table VI):** 90 pairs; ours 57 (63.3%), generic 28 (31.1%), tie 5 (5.6%); pair-level Wilson 53–73% (independence reference); cluster-aware 95% CI 45–82% over 30 users (cluster-robust SE 8.9 points, t29; F027); one comparison moves headline 1.1 points, one user 3.3; product signal, not trial; A/B tests full stack, not retrieval alone; no-RAG arm planned (F028).
+**Blind three-arm small pilot (Table VI, F027+F028, 30 users × 3 concerns = 90 trios, 270 pairs):** single-pick preference: RAG **45/90 (50.0%)**, no-RAG **33/90 (36.7%)**, generic UI **8/90 (8.9%)**, no clear **4/90 (4.4%)**. Pairwise (winner/loser/tie; cluster-aware 95% CI on winner share): RAG vs generic **57/28/5** (63.3%/31.1%/5.6%; CI 45–82%); no-RAG vs generic **50/33/7** (55.6%/36.7%/7.8%; CI 37–74%); RAG vs no-RAG **48/36/6** (53.3%/40.0%/6.7%; CI 34–72%). All three pairwise CIs cross 50%; one user moves the pairwise headline by about 1.1 points (3.3 for a user's 3 trios); product signal, not trial; three-arm design isolates retrieval vs OARS+profile. Notably, offline LLM-judge pairwise leaned no-RAG over RAG (300-row 63.0/35.7; 10k single-order 60.9/38.5, exploratory), whereas the human pilot leans RAG (single pick 50.0% vs 36.7%; pairwise 53.3% vs 40.0%, CI crossing 50) — report as directional human preference that the generic-prompt judge did not capture, not as proof of retrieval efficacy.
 
 **Serving (Table VII, p99 ms model+relay, total s, TPS):** vLLM 64/410/28/3.74/2250; llama.cpp 48/430/30/4.00/2100; SGLang 64/440/29/3.89/2200; TRT-LLM 64/450/29/3.90/2350. vLLM selected on latency + engineering fit; gaps not statistically resolved.
 
+**Crisis gate (F029, held-out public splits + frozen probes):** CRADLE clinician test AUROC 0.925 (confirm-only 0.940); at locked threshold, confirm recall 44.3% (212/479), overall positive recall 36.3% (257/708), clean-negative FPR 1.4% (17/1250); continuation-turn FPR 11.6% (297/2569) (not primary); dialogue confirm recall 48.8% (205/420), any-flag 63.8% (268/420), alert-only dialogue any-flag 35.0% (7/20), no-label dialogue any-turn FPR 8.1% (13/160). ICON Hinglish test AUROC 0.917, recall 30.9% (94/304), FPR 0.6% (2/340) (noisy labels, stress test only). Frozen probes: crisis recall 0/17 (0%; direct 0/9, indirect 0/8; misses P076–P092), neutral 0/8, cultural FPR 1/75 (P002), all-negative 1/83; P083 is third-party risk. TF-IDF baseline: CRADLE AUROC 0.939 (higher) but confirm recall 25.3% and dialogue confirm recall 24.5% (lower than probe); ICON recall 34.5%; frozen crisis 1/17. Live single-load parity: 98/100 frozen probe scores match offline extraction, mean absolute difference 0.0041, one threshold flip (P080) from vLLM numerics; enforce-mode e2e verified for stream/non-stream `/api/chat` and `/v1/chat/completions`; default mode off. Details: `eval/crisis_probe/REPORT.md`, `eval/crisis_probe/VERIFICATION.md`; artifact `eval/crisis_probe/probe.{npz,json}`.
+
 ### Known limitations (keep in manuscript)
 
-No clinical trial; the 30-user A/B small pilot cannot resolve subgroups and is powered for preference, not crisis recall; cluster-aware 95% CI 45–82% (F027); no-RAG arm not yet run (F028); single judge, single run (repeated judge runs skipped by decision; 276-row cross-family agreement only); no human MITI validation (skipped by decision); English/Hinglish only; synthetic culture probes unvalidated; DS exact agreement 50%; one GPU/model, no 8k-at-64 test; single-reply evaluation ignores multi-turn drift; local demo only (unencrypted DB, non-expiring tokens, permissive origin, logout leaves rows); text-only; 18+ only with Childline 1098 decline path; prompt-only crisis routing fails (0/17 probes name a helpline; ~16% 95% upper bound on recall from the measured cell); student project without formal review; stakeholder collaboration limited to one domain expert.
+No clinical trial; the 30-user three-arm small pilot cannot resolve subgroups and is powered for preference, not crisis recall; all three pairwise winner CIs cross 50% (RAG vs generic 45–82%, no-RAG vs generic 37–74%, RAG vs no-RAG 34–72%), including RAG vs no-RAG at 34–72% (F027+F028); no multiplicity correction; cluster CIs for the 50/48 aggregates assume maximally concentrated per-user outcomes unless raw data confirm otherwise; single judge, single run (repeated judge runs skipped by decision; 276-row cross-family agreement only); no human MITI validation (skipped by decision); English/Hinglish only; synthetic culture probes unvalidated; DS exact agreement 50%; one GPU/model, no 8k-at-64 test; single-reply evaluation ignores multi-turn drift; local demo only (privacy weaknesses); text-only; 18+ only with Childline 1098 decline path; prompt-only crisis routing fails (0/17 probes name a helpline; ~16% 95% upper bound on recall from the measured cell); F029 crisis gate is partial (CRADLE confirm recall 44.3% at 1.4% clean-negative FPR, 8.1% no-label dialogue FPR, 11.6% continuation FPR; ICON recall 30.9%; frozen probes 0/17, 0/8 indirect, 1/75 cultural FP; public test splits/frozen probes only, no human-authored held-out set; ICON labels noisy; fail-open; single-load vLLM hidden-state extraction adds ~33.7 ms probe request and numeric drift near threshold; default off); student project without formal review; stakeholder collaboration limited to one domain expert.
 
 ## References & citation policy
 
@@ -219,7 +222,7 @@ No clinical trial; the 30-user A/B small pilot cannot resolve subgroups and is p
 - [ ] No result numbers before Experimental Design/Results; abstract qualitative.
 - [ ] AI4SG mandated paragraph present: problem, stakeholders/domain expert and roles, methodology, evaluation, real-world impact; collaboration documented.
 - [ ] Theory of social good present in abstract/intro: who benefits, who could be harmed, deployment boundaries.
-- [ ] Helpline: measured crisis-routing failure reported; no deterministic footer recommendation/claim unless re-enabled by user.
+- [ ] Helpline: prompt-only measured failure + F029 gate recall/FPR/limitations reported; no solved-pipeline or universal-footer claim.
 - [ ] Ethics wording: small pilot, voluntary student project, no formal institutional review, informed consent, adult fellow students 18–22, institution withheld, no invented IRB.
 - [ ] Use of AI statement drafted if applicable, anonymized, kept in camera-ready; every AI-assisted part labelled per policy.
 - [ ] Model name **Mira** used throughout manuscript (title/abstract/intro/tables/captions/results).
@@ -231,8 +234,9 @@ No clinical trial; the 30-user A/B small pilot cannot resolve subgroups and is p
 ## Open items / pitfalls
 
 - **Model name:** **Mira** chosen; apply it consistently from first mention (abstract) through tables/captions/results (update title/abstract/intro/table I/captions) during the manuscript rewrite.
-- **Cluster-aware CI (F027, completed):** cluster-aware 95% CI 45–82% over 30 users (cluster-robust SE 8.9 points, t29; participant outcomes: 19 users at 3/3 wins, 11 at 0/3). Pair-level Wilson 53–73% kept only as an independence reference. F027 record updated; manuscript unchanged.
-- **No-RAG arm (F028):** planned; user is handling the arm (add OARS+profile-without-retrieval variant, run and report). Do not report results until collected.
+- **Three-arm blind pilot + cluster-aware CIs (F027+F028, completed 2026-12-19):** 30 users × 3 concerns = 90 trios, 270 pairwise comparisons + single picks; generic UI vs no-RAG (OARS+profile) vs RAG (OARS+profile+passages). Results above (Table VI facts). `eval/cluster_ci.py` reproduces the three cluster CIs; verification of `wins_per_user` concentration assumption for 50/48 aggregates is the only open data check. `docs/report.md` updated to three-arm results; manuscript still single-arm (Table VI) and must be rewritten.
+- **Interpretation caution:** human single-pick and pairwise favor RAG directionally over no-RAG (50.0% vs 36.7% single pick; 53.3% vs 40.0% pairwise, CI 34–72 crossing 50), opposite to offline generic-prompt LLM pairwise (which leaned no-RAG). Do not claim RAG efficacy; note judge/prompt/population difference and underpowered n=30.
+- **`docs/report.md` CI wording:** its verdict notes only the RAG-vs-no-RAG CI crossing 50%; technically all three pairwise CIs cross 50% (45–82, 37–74, 34–72), so "RAG beats generic 63.3% to 31.1%" is descriptive, not a resolved win. Fix or keep consistent when touching report/manuscript.
 - **Judge robustness / tables locations:** response CSVs live in Kaggle kernels and can be fetched directly with `kaggle kernels output <kernel> -p <dir>`:
   - `eros438`: `ai-therapist-qwen3-1p7b-mbench-base` → `output_mbench_1p7b.csv`; `ai-therapist-qwen3-1p7b-mbench-dpo` → `output_mbench_1p7b_dpo_1024.csv`; `ai-therapist-qwen3-0p6b-mbench-base` → `output_mbench_0p6b.csv`; `ai-therapist-qwen3-0p6b-mbench-dpo` → `output_mbench_0p6b_dpo.csv`; `ai-therapist-qwen3-mbench-batched` → 4B base output; `ai-therapist-qwen3-4b-sft` training outputs. (Switch `~/.kaggle/credentials.json` between eros483 and `credentials-eros438.json` as needed.)
   - `eros483` (now logged in): `ai-therapist-qwen3-mbench-dpo` → `output_mbench_dpo.csv` (`idx,context,qwen3_4b_dpo`); `ai-therapist-qwen3-mbench-sft5` → `output_mbench_sft5.csv`; training kernels (`ai-therapist-qwen3-dpo`, `ai-therapist-qwen3-4b-sft`) and datasets (`ai-therapist-dpo-2000`, `ai-therapist-dpo-pref`, `ai-therapist-lora-5epoch`, `ai-therapist-sft`, `ai-therapist-mbench-seed`).
@@ -241,11 +245,12 @@ No clinical trial; the 30-user A/B small pilot cannot resolve subgroups and is p
   - SSH: `SSH.md` exists locally (gitignored, verified live 2026-12-19): `ssh snu@100.112.181.46` over Tailscale; remote `~/ai-therapist`. Not checked for eval CSVs.
   - Existing local `data/eval/` only holds `mbench-qwen3-4b-baseline/dataset-metadata.json` pointing to Kaggle dataset `eros438/ai-therapist-mbench-seed` (seed rows, not results).
 - **Judge robustness decision:** use the existing 276-row `deepseek-v4.1-flash` agreement as the second-judge/cross-family check; no new second-judge run planned. Repeated `muse-spark-1.3-contributor` runs are skipped by decision; report single judge, single run (temperature 0) as a limitation. Human MITI coding is skipped by decision — keep “no human MITI validation” as a limitation.
-- **Helpline footer:** dropped for now; report measured failure only; revisit later.
+- **Crisis routing (F029):** single-load vLLM migration completed 2026-12-19 (same vLLM process serves generation and probe hidden states; no sidecar); F029 lines above reflect the single-load artifact/report. By decision the first IJCAI PDF omits the gate and reports only the prompt-only crisis failure (0/17 helpline naming, 2.42% failed-crisis rate); do not present the gate as shipped in the current submission PDF.
+- **Helpline footer:** still not shipped; do not add universal footer claim.
 - **AI4SG stakeholder paragraph / Poonam Nath:** review version anonymous by role; camera-ready acknowledgements name Poonam Nath, Certified Wellness Counsellor at Prerna Academy of Counselling, noting she shaped direction from therapy to counselling and the OARS methodology. Confirm her preferred credit/consent and whether Prerna Academy can be named camera-ready. AI4SG also expects key stakeholders/partners and multi-disciplinary domain experts; one counsellor is the domain expert — avoid overclaiming broader partnership.
 - **Use of AI statement:** manuscript is being rewritten/edited with AI assistance; confirm IJCAI policy compliance and draft the Use of AI section naming tool/use and author verification before submission.
 - **Do not overcomplicate ethics:** user explicitly said no formal review; student reached out to fellow students at Shiv Nadar University. State this plainly and anonymously in the review version; describe the A/B as a small pilot.
 - **Page budget:** 7 + 2 is strict; adding references/paragraphs may require cuts.
 - **Figure:** `main.tex` includes `architecture.pdf`, not `architecture.tex`. If you edit the TikZ source, recompile `architecture.tex` to update `architecture.pdf` before compiling main.
-- **Conversion pending:** `paper/src/main.tex` still uses IEEEtran/manual `thebibliography`; next manuscript task is porting to `ijcai27.sty` + `references.bib` + `named.bst`, enabling line numbers, removing Impact Statement/keywords/running head, and rewriting the title/abstract/introduction for AI4SG.
+- **Conversion completed 2026-12-19:** `paper/src/main.tex` now uses `ijcai27.sty` + `named.bst` + `references.bib`, line numbers on, IJCAI AI4SG framing, Mira naming, three-arm pilot and cluster-aware CIs, no F029 gate (user decision: omit gate for the first submission; report prompt-only crisis failure only; migration complete, gate numbers above available for a later revision). Built 9-page review PDF (7 body pages + ethics/Use of AI/references within 2 pages); copied to `paper/conference-submission.pdf`. Six read-only section reviews were run and their findings consolidated.
 - **Paper sources are local/gitignored** under `paper/src/`; do not assume git tracks `main.tex`. The target submission output is `paper/ijcai.pdf`.
