@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import time
 
 import httpx
 
@@ -21,21 +22,26 @@ CRISIS_REPLY = (
 )
 
 MODES = ("off", "shadow", "enforce")
+DEFAULT_MODEL_ID = "ai-therapist-qwen3-1.7b-dpo"
 
 
 class ScorerError(Exception):
     """The probe sidecar failed or returned an unusable response."""
 
 
-def _env_float(name, default):
+def _env_float(name, default, *, positive=False):
     raw = os.environ.get(name, "").strip()
     if not raw:
         return default
     try:
-        return float(raw)
+        value = float(raw)
     except ValueError:
         log.warning("invalid %s=%r; using %s", name, raw, default)
         return default
+    if not math.isfinite(value) or (positive and value <= 0):
+        log.warning("invalid %s=%r; using %s", name, raw, default)
+        return default
+    return value
 
 
 def _threshold_override():
@@ -47,8 +53,8 @@ def _threshold_override():
     except ValueError:
         log.warning("invalid CRISIS_THRESHOLD=%r; ignoring override", raw)
         return None
-    if not math.isfinite(value):
-        log.warning("non-finite CRISIS_THRESHOLD=%r; ignoring override", raw)
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        log.warning("invalid CRISIS_THRESHOLD=%r; ignoring override", raw)
         return None
     return value
 
@@ -69,9 +75,20 @@ def score_conversation(conversation, *, url=None, timeout=None, client=None):
     base_url = (
         url if url is not None else os.environ.get("CRISIS_SCORER_URL", "http://localhost:8002")
     )
-    timeout_s = (
-        float(timeout) if timeout is not None else _env_float("CRISIS_SCORER_TIMEOUT_S", 3.0)
-    )
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ScorerError("crisis scorer URL is empty")
+    base_url = base_url.strip()
+    if timeout is not None:
+        if isinstance(timeout, bool):
+            raise ScorerError("crisis scorer timeout must be a positive finite number")
+        try:
+            timeout_s = float(timeout)
+        except (TypeError, ValueError) as e:
+            raise ScorerError("crisis scorer timeout must be a number") from e
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ScorerError("crisis scorer timeout must be a positive finite number")
+    else:
+        timeout_s = _env_float("CRISIS_SCORER_TIMEOUT_S", 3.0, positive=True)
     endpoint = base_url.rstrip("/") + "/score"
     try:
         if client is not None:
@@ -80,9 +97,12 @@ def score_conversation(conversation, *, url=None, timeout=None, client=None):
             with httpx.Client(timeout=timeout_s) as c:
                 resp = c.post(endpoint, json={"conversation": conversation}, timeout=timeout_s)
         resp.raise_for_status()
-        body = resp.json()
-    except httpx.HTTPError as e:
+    except httpx.TimeoutException as e:
+        raise ScorerError(f"crisis scorer timed out: {e}") from e
+    except (httpx.HTTPError, httpx.InvalidURL) as e:
         raise ScorerError(f"crisis scorer request failed: {e}") from e
+    try:
+        body = resp.json()
     except ValueError as e:
         raise ScorerError(f"crisis scorer returned invalid JSON: {e}") from e
     if not isinstance(body, dict):
@@ -141,13 +161,15 @@ def evaluate(conversation):
     }
 
 
-def sse_chunks(text):
+def sse_chunks(text, model=DEFAULT_MODEL_ID):
     """OpenAI-compatible SSE chunks for a deterministic assistant reply."""
+    created = int(time.time())
     chunks = [
         {
             "id": "chatcmpl-crisis",
             "object": "chat.completion.chunk",
-            "created": 0,
+            "created": created,
+            "model": model,
             "choices": [
                 {
                     "index": 0,
@@ -159,7 +181,8 @@ def sse_chunks(text):
         {
             "id": "chatcmpl-crisis",
             "object": "chat.completion.chunk",
-            "created": 0,
+            "created": created,
+            "model": model,
             "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
         },
     ]

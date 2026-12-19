@@ -1,5 +1,7 @@
 """F029-5 crisis routing through /api/chat and /v1/chat/completions."""
 
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -92,9 +94,36 @@ def test_api_chat_enforce_crisis_stream_persists_and_marks_header(tdb, monkeypat
     assert r.headers["x-crisis-route"] == "1"
     sid = r.headers["x-session-id"]
     assert app_module._delta_text(r.content) == crisis.CRISIS_REPLY
+    first = json.loads(r.content.decode("utf-8").split("data: ", 1)[1].split("\n\n", 1)[0])
+    assert first["model"] == core.MODEL_ID
+    assert first["object"] == "chat.completion.chunk"
+    assert isinstance(first["created"], int) and first["created"] > 0
     assert db_module.get_history(1, sid) == [
         {"role": "user", "content": "I want to die"},
         {"role": "assistant", "content": crisis.CRISIS_REPLY},
+    ]
+
+
+def test_api_chat_ignores_blank_history_turns_in_probe_conversation(tdb, monkeypatch):
+    monkeypatch.setenv("CRISIS_ROUTER", "enforce")
+    seen = {}
+    monkeypatch.setattr(crisis, "score_conversation", _scorer_returns(0.95, seen=seen))
+    monkeypatch.setattr(
+        core, "chat", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no chat"))
+    )
+    token = _register(tdb)
+    db_module.add_message(1, "s-blank", "user", "earlier")
+    db_module.add_message(1, "s-blank", "assistant", " \t\n ")
+    r = tdb.post(
+        "/api/chat",
+        headers=_auth(token),
+        json={"session_id": "s-blank", "message": "I want to end it"},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["crisis"] is True
+    assert seen["conversation"] == [
+        {"role": "user", "content": "earlier"},
+        {"role": "user", "content": "I want to end it"},
     ]
 
 
@@ -223,6 +252,36 @@ def test_v1_completions_enforce_crisis_stream(tdb, monkeypatch):
     assert r.status_code == 200, r.text
     assert r.headers["content-type"].startswith("text/event-stream")
     assert app_module._delta_text(r.content) == crisis.CRISIS_REPLY
+    first = json.loads(r.content.decode("utf-8").split("data: ", 1)[1].split("\n\n", 1)[0])
+    assert first["model"] == core.MODEL_ID
+
+
+def test_v1_completions_ignores_blank_history_turns_in_probe_conversation(tdb, monkeypatch):
+    monkeypatch.setenv("CRISIS_ROUTER", "enforce")
+    seen = {}
+    monkeypatch.setattr(crisis, "score_conversation", _scorer_returns(0.95, seen=seen))
+
+    def no_chat(*args, **kwargs):
+        raise AssertionError("core.chat must not run on routed crisis")
+
+    monkeypatch.setattr(core, "chat", no_chat)
+    r = tdb.post(
+        "/v1/chat/completions",
+        json={
+            "model": "x",
+            "messages": [
+                {"role": "user", "content": "earlier"},
+                {"role": "assistant", "content": " \t\n "},
+                {"role": "user", "content": "I want to die"},
+            ],
+        },
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["choices"][0]["message"]["content"] == crisis.CRISIS_REPLY
+    assert seen["conversation"] == [
+        {"role": "user", "content": "earlier"},
+        {"role": "user", "content": "I want to die"},
+    ]
 
 
 def test_v1_completions_probe_uses_roles_up_to_current_user_turn(tdb, monkeypatch):

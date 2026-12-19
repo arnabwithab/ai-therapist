@@ -12,6 +12,24 @@ DEFAULT_ADAPTER = "arnabwithab/ai-therapist-qwen3-1.7b-dpo-lora"
 DEFAULT_DEVICE = "cuda"
 
 
+def _clean_meta(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def check_artifact_metadata(meta, model_name, adapter_name):
+    """Reject artifacts trained for a different base model or adapter."""
+    for key, expected in (("model", model_name), ("adapter", adapter_name)):
+        recorded = _clean_meta(meta.get(key))
+        expected_clean = _clean_meta(expected)
+        if recorded is not None and recorded != expected_clean:
+            raise ValueError(
+                f"probe artifact {key} {recorded!r} does not match configured " f"{expected!r}"
+            )
+
+
 class CrisisScorer:
     """Loads the frozen model + LoRA adapter and scores a conversation with a probe."""
 
@@ -23,6 +41,10 @@ class CrisisScorer:
         device=DEFAULT_DEVICE,
     ):
         self.artifact = ProbeArtifact.load(probe_path)
+        meta = self.artifact.meta
+        check_artifact_metadata(meta, model_name, adapter_name)
+        model_revision = _clean_meta(meta.get("model_revision"))
+        adapter_revision = _clean_meta(meta.get("adapter_revision"))
         # Heavy ML imports stay here so `import src.crisis.scorer` is cheap/CPU-safe.
         import torch
         from peft import PeftModel
@@ -30,9 +52,16 @@ class CrisisScorer:
 
         self._torch = torch
         self.device = device
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
-        base = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=torch.bfloat16)
-        self.model = PeftModel.from_pretrained(base, adapter_name).eval().to(device)
+        tokenizer_kwargs = {"revision": model_revision} if model_revision else {}
+        self.tokenizer = AutoTokenizer.from_pretrained(model_name, **tokenizer_kwargs)
+        base_kwargs = {"torch_dtype": torch.bfloat16}
+        if model_revision:
+            base_kwargs["revision"] = model_revision
+        base = AutoModelForCausalLM.from_pretrained(model_name, **base_kwargs)
+        adapter_kwargs = {"revision": adapter_revision} if adapter_revision else {}
+        self.model = (
+            PeftModel.from_pretrained(base, adapter_name, **adapter_kwargs).eval().to(device)
+        )
 
     def score(self, conversation):
         from src.crisis.format import render_probe_text
@@ -54,6 +83,8 @@ class CrisisScorer:
                 output_hidden_states=True,
                 use_cache=False,
             )
+        # HF hidden_states tuple: index 0 is the embedding output, indices 1..N
+        # are decoder layers; extraction and training use this same index.
         hidden_states = out.hidden_states
         layer = int(self.artifact.layer)
         if layer < 0 or layer >= len(hidden_states):

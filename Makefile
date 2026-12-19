@@ -114,7 +114,7 @@ CRISIS_DATASETS ?= cradle_train,cradle_val,cradle_test,icon_train,icon_val,icon_
 CRISIS_LAYERS ?= all
 CRISIS_LIMIT ?= 0
 CRISIS_BATCH ?= 16
-CRISIS_TARGET_FPR ?= 0.05
+CRISIS_TARGET_FPR ?= 0.01
 CRISIS_MODEL_REV ?=
 CRISIS_ADAPTER_REV ?=
 

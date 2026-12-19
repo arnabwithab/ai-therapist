@@ -141,14 +141,14 @@ def api_chat(req: ApiChatRequest, user_id: int = Depends(_current_user)):
     probe_conversation = [
         {"role": m["role"], "content": m["content"]}
         for m in history
-        if m.get("role") in ("user", "assistant")
+        if m.get("role") in ("user", "assistant") and str(m.get("content") or "").strip()
     ] + [{"role": "user", "content": message}]
     if crisis.evaluate(probe_conversation)["routed"]:
         db.add_message(user_id, sid, "user", message)
         db.add_message(user_id, sid, "assistant", crisis.CRISIS_REPLY)
         if req.stream:
             return StreamingResponse(
-                iter(crisis.sse_chunks(crisis.CRISIS_REPLY)),
+                iter(crisis.sse_chunks(crisis.CRISIS_REPLY, model=core.MODEL_ID)),
                 media_type="text/event-stream",
                 headers={"X-Session-Id": sid, "X-Crisis-Route": "1"},
             )
@@ -221,12 +221,12 @@ def completions(req: ChatRequest):
     probe_conversation = [
         {"role": m.role, "content": m.content}
         for m in req.messages[: idx + 1]
-        if m.role in ("user", "assistant")
+        if m.role in ("user", "assistant") and m.content.strip()
     ]
     if crisis.evaluate(probe_conversation)["routed"]:
         if req.stream:
             return StreamingResponse(
-                iter(crisis.sse_chunks(crisis.CRISIS_REPLY)),
+                iter(crisis.sse_chunks(crisis.CRISIS_REPLY, model=core.MODEL_ID)),
                 media_type="text/event-stream",
                 headers={"X-Crisis-Route": "1"},
             )
