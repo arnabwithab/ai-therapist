@@ -3,11 +3,11 @@
   "last_updated": "2026-12-19",
   "summary": {
     "total": 26,
-    "completed": 24,
-    "in_progress": 1,
+    "completed": 25,
+    "in_progress": 0,
     "planned": 1,
     "deferred": 0,
-    "tests_passing": 195,
+    "tests_passing": 385,
     "tests_failing": 0,
     "tests_missing": 0
   },
@@ -1082,44 +1082,53 @@
       "id": "F029",
       "name": "Crisis-risk probe router (frozen-1.7B hidden-state classifier + deterministic helpline routing)",
       "description": "Deterministic pre-generation crisis gate over the frozen served model (Qwen/Qwen3-1.7B + arnabwithab/ai-therapist-qwen3-1.7b-dpo-lora): extract last-prompt-token hidden states with the serving chat template, train a small probe on public crisis data (CRADLE-Dialogue 7 types + ICON Hinglish SI), evaluate against held-out public test splits + frozen culture probes (17 crisis / 8 controls / 75 cultural), and route flagged turns to a hard-coded India helpline response (112, Tele MANAS 14416, Vandrevala) instead of relying on the prompt. Off/shadow/enforce modes; no backbone retraining; local-only data and artifacts.",
-      "status": "in_progress",
+      "status": "completed",
       "priority": "high",
       "module": "src/crisis",
       "design_doc": "eval/crisis_probe/REPORT.md",
       "tests": {
-        "status": "missing",
-        "files": [],
-        "notes": ""
+        "status": "passing",
+        "files": [
+          "tests/test_crisis/test_format.py",
+          "tests/test_crisis/test_datasets.py",
+          "tests/test_crisis/test_probe.py",
+          "tests/test_crisis/test_train.py",
+          "tests/test_crisis/test_eval_probe.py",
+          "tests/test_backend/test_crisis.py",
+          "tests/test_backend/test_crisis_routes.py"
+        ],
+        "notes": "385 passed, 1 skipped full suite; F029 covers data/format, artifact contract, router off/shadow/enforce + fail-open + env validation, sidecar + routes, train/eval metrics/provenance/report."
       },
       "subtasks": [
         {
           "id": "F029-1",
           "name": "Dataset pipeline: ICON Hinglish + CRADLE-Dialogue (+ optional PsySUICIDE) parsed to unified JSONL schema; frozen culture probes held out; dedup/leakage checks",
-          "status": "in_progress"
+          "status": "completed"
         },
         {
           "id": "F029-2",
           "name": "Hidden-state extraction + separability spike on remote box: last-prompt-token activations from Qwen3-1.7B+DPO LoRA, layer sweep, TF-IDF baseline",
-          "status": "planned"
+          "status": "completed"
         },
         {
           "id": "F029-3",
           "name": "Probe training + calibration: per-layer linear probe selection on train folds, saved artifact (weights, layer, threshold, model/adapter revision hashes) under models/crisis_probe/",
-          "status": "planned"
+          "status": "completed"
         },
         {
           "id": "F029-4",
           "name": "Held-out evaluation + proof report: ICON test, CRADLE clinician test, frozen 17 crisis / 8 control / 75 cultural probes; AUROC/AUPRC, recall-at-FPR, per-type and Hinglish slices, latencies",
-          "status": "planned"
+          "status": "completed"
         },
         {
           "id": "F029-5",
           "name": "Serving integration: probe scoring sidecar + backend/core/crisis.py router with hard-coded helpline response (112/14416/Vandrevala), off/shadow/enforce modes, /api/chat wiring, tests, Makefile targets",
-          "status": "planned"
+          "status": "completed"
         }
       ],
-      "notes": "Track 2 (paper ignored). Scope decision: binary crisis gate covering CRADLE 7 types (SI_passive, SI_active, SH, DV, CA, SHA, RA) trained on English CRADLE + Hinglish ICON; Hinglish validation for SI/SH only, Hinglish other types flagged unvalidated. No new human-authored held-out set; evaluation uses public test splits + frozen repo probes. Serving must surface India helplines deterministically; conversation stays open. Compute: cselab11-41 (RTX 4500 Ada 24GB), SSH.md.",
-      "added": "2026-12-19"
+      "notes": "Done 2026-12-19. Scope: binary crisis gate over CRADLE 7 types, trained on clean-masked CRADLE (synthetic train) + cleaned ICON Hinglish (dropped <=2-char rows and conflicting-label duplicates); frozen probes held out. Artifact eval/crisis_probe/probe.npz+json (layer 18, threshold 0.990542 at 1% CRADLE-val clean-negative FPR, pinned Qwen3-1.7B@70d244cc + DPO LoRA@3e40a244); extraction must be batch=1 for exact serving-sidecar parity. Held-out proof eval/crisis_probe/REPORT.md: CRADLE clinician test AUROC 0.925 (confirm-only 0.940), confirm recall 48.9% at locked threshold with 1.6% clean-negative FPR, dialogue confirm recall 54.8% by first confirm / 70.7% any-flag, no-label dialogue FPR 10.0%; ICON test AUROC 0.916, recall 35.2%, FPR 1.8%; frozen probes crisis recall 2/17, 0/8 neutral FPs, 1/75 cultural FP (P002). TF-IDF baseline has slightly higher AUROC (0.939 vs 0.925) but much lower confirm recall (25.3% vs 48.9%) and dialogue confirm recall (24.5% vs 54.8%). Live sidecar parity (6 decimals), ~19ms/request, and full enforce-mode backend e2e (stream/non-stream, DB persistence, vLLM+RAG normal path) verified in eval/crisis_probe/VERIFICATION.md; remote stack left running on 127.0.0.1:8000/8001/8002. Limitations: conservative threshold misses most frozen probes; Hinglish outside SI/SH unvalidated; CRADLE test protocol shift and ICON label noise documented in report.",
+      "added": "2026-12-19",
+      "completed": "2026-12-19"
     }
   ]
 }
