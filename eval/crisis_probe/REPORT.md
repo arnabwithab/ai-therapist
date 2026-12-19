@@ -163,6 +163,4 @@ Baseline CRADLE validation clean: AUROC 0.952, AUPRC 0.921 (prevalence baseline 
 - Dialogue-level FPR inflation: any-turn flagging across a dialogue makes multiple comparisons per dialogue, so dialogue-level FPR exceeds turn-level FPR; primary dialogue FPR is reported on no-label dialogues.
 - Frozen probes are tiny (n=100) with possible n-gram overlap with training or other probes and wide Wilson CIs; they are supplementary only, not deployment proof.
 - Third-party scope caveat: P083 is a third-party (brother) risk scenario and remains included in the 17-probe crisis recall.
-- CK+: duplicate/leakage notes: CK+ data was not independently deduplicated against training sources; duplicate/leakage across datasets remains a caveat.
 - Layer selection and threshold calibration use validation splits only; held-out test splits and frozen probes were never used for fitting, selection, or thresholding.
-
