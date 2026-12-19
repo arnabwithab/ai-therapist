@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "chromadb>=1.0.0",
-    # vLLM 0.23.0 (hidden-state extraction fix) caps fastapi <0.137; our routes use stable APIs.
+    # vLLM 0.24.0 (hidden-state extraction fix) caps fastapi <0.137; our routes use stable APIs.
     "fastapi>=0.133.0,<0.137.0",
     "httpx>=0.28.1",
     "huggingface-hub>=0.36.2",

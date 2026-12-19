@@ -3,11 +3,11 @@
   "last_updated": "2026-12-19",
   "summary": {
     "total": 26,
-    "completed": 25,
+    "completed": 26,
     "in_progress": 0,
-    "planned": 1,
+    "planned": 0,
     "deferred": 0,
-    "tests_passing": 385,
+    "tests_passing": 469,
     "tests_failing": 0,
     "tests_missing": 0
   },
@@ -1021,8 +1021,8 @@
     },
     {
       "id": "F027",
-      "name": "Cluster-aware CI for blind A/B pilot",
-      "description": "Replace/supplement the pair-level Wilson interval in the blind A/B small pilot with a cluster-aware confidence interval accounting for the 30 users x 3 concerns design.",
+      "name": "Three-arm blind A/B (generic UI, no-RAG, RAG) with cluster-aware CIs",
+      "description": "Thirty-user x 3-concern blind, randomized, within-subject three-arm preference study: generic chatbot UI vs product without RAG (OARS + profile) vs product with RAG (OARS + profile + retrieved passages). 90 trios; each trio yields three pairwise comparisons (270 pairs, 90 per pair) plus a single-pick preference; cluster-aware CIs over 30 users.",
       "status": "completed",
       "priority": "high",
       "module": "eval",
@@ -1030,53 +1030,54 @@
       "tests": {
         "status": "n/a",
         "files": [],
-        "notes": "Analysis-only; eval/cluster_ci_f027.py reproduces the interval. No unit tests."
+        "notes": "Analysis-only; eval/cluster_ci.py reproduces the three-arm pairwise intervals. No unit tests."
       },
       "subtasks": [
         {
           "id": "F027-1",
-          "name": "Locate participant-level A/B outcomes",
+          "name": "Collect three-arm participant-level outcomes",
           "status": "completed",
-          "notes": "30 users, three concerns each; 19 users at 3/3 wins and 11 at 0/3."
+          "notes": "90 trios (30 users x 3 concerns): single pick 45 RAG / 33 no-RAG / 8 generic / 4 no clear; pairwise RAG-generic 57/28/5, no-RAG-generic 50/33/7, RAG-no-RAG 48/36/6."
         },
         {
           "id": "F027-2",
-          "name": "Compute cluster-aware interval",
+          "name": "Compute cluster-aware intervals for three pairwise comparisons",
           "status": "completed",
-          "notes": "Cluster-aware 95% CI: 45-82% (cluster-robust SE 8.9 points, t29)."
+          "notes": "Winner CIs: RAG vs generic 45-82%; no-RAG vs generic 37-74%; RAG vs no-RAG 34-72% (30 users, t29)."
         }
       ],
-      "notes": "F027 completed 2026-12-19. Pair-level Wilson 53-73% kept only as an independence reference; cluster-aware 95% CI 45-82% over 30 users (SE 8.9 points, t29).",
+      "notes": "F027 completed 2026-12-19; combines F028 no-RAG arm into the three-arm study. Single pick: RAG 50.0%, no-RAG 36.7%, generic 8.9%, no clear 4.4%. Pairwise winner CIs: RAG vs generic 45-82%, no-RAG vs generic 37-74%, RAG vs no-RAG 34-72%.",
       "added": "2026-12-19",
       "completed": "2026-12-19"
     },
     {
       "id": "F028",
       "name": "No-RAG arm for the blind A/B pilot",
-      "description": "Add a no-RAG arm to the blind preference pilot: OARS + profile presentation without retrieved passages, everything else identical, so retrieval is isolated. Report separately once collected.",
-      "status": "planned",
+      "description": "No-RAG arm of the combined F027 three-arm study: OARS + profile presentation without retrieved passages. 30 users x 3 concerns; no-RAG vs generic 50/33/7; RAG vs no-RAG 48/36/6; single pick 33/90 (36.7%).",
+      "status": "completed",
       "priority": "high",
       "module": "eval",
       "design_doc": "docs/paper.md",
       "tests": {
         "status": "n/a",
         "files": [],
-        "notes": "Human pilot arm; no unit tests."
+        "notes": "Combined three-arm study; no unit tests."
       },
       "subtasks": [
         {
           "id": "F028-1",
           "name": "Implement no-RAG product/pilot variant",
-          "status": "planned"
+          "status": "completed"
         },
         {
           "id": "F028-2",
           "name": "Run pilot arm and report results",
-          "status": "planned"
+          "status": "completed"
         }
       ],
-      "notes": "Open point in docs/paper.md; current A/B compares full stack vs generic chatbot and does not isolate retrieval. User is handling the arm.",
-      "added": "2026-12-19"
+      "notes": "Completed as part of the combined F027 three-arm study; no separate arm.",
+      "added": "2026-12-19",
+      "completed": "2026-12-19"
     },
     {
       "id": "F029",
@@ -1092,12 +1093,14 @@
           "tests/test_crisis/test_format.py",
           "tests/test_crisis/test_datasets.py",
           "tests/test_crisis/test_probe.py",
+          "tests/test_crisis/test_hidden_state_io.py",
+          "tests/test_crisis/test_vllm_probe.py",
           "tests/test_crisis/test_train.py",
           "tests/test_crisis/test_eval_probe.py",
           "tests/test_backend/test_crisis.py",
           "tests/test_backend/test_crisis_routes.py"
         ],
-        "notes": "385 passed, 1 skipped full suite; F029 covers data/format, artifact contract, router off/shadow/enforce + fail-open + env validation, sidecar + routes, train/eval metrics/provenance/report."
+        "notes": "469 passed, 1 skipped full suite; F029 covers data/format, artifact contract, hidden-state IO (lock/bf16/sweep), vLLM extraction/probe client, router off/shadow/enforce + fail-open + env validation, routes, train/eval metrics/provenance/report."
       },
       "subtasks": [
         {
@@ -1122,11 +1125,11 @@
         },
         {
           "id": "F029-5",
-          "name": "Serving integration: probe scoring sidecar + backend/core/crisis.py router with hard-coded helpline response (112/14416/Vandrevala), off/shadow/enforce modes, /api/chat wiring, tests, Makefile targets",
+          "name": "Serving integration: single-load vLLM hidden-state probe client + backend/core/crisis.py router with hard-coded helpline response (112/14416/Vandrevala), off/shadow/enforce modes, /api/chat + /v1 wiring, tmpfs cleanup, tests, Makefile targets",
           "status": "completed"
         }
       ],
-      "notes": "Done 2026-12-19. Scope: binary crisis gate over CRADLE 7 types, trained on clean-masked CRADLE (synthetic train) + cleaned ICON Hinglish (dropped <=2-char rows and conflicting-label duplicates); frozen probes held out. Artifact eval/crisis_probe/probe.npz+json (layer 18, threshold 0.990542 at 1% CRADLE-val clean-negative FPR, pinned Qwen3-1.7B@70d244cc + DPO LoRA@3e40a244); extraction must be batch=1 for exact serving-sidecar parity. Held-out proof eval/crisis_probe/REPORT.md: CRADLE clinician test AUROC 0.925 (confirm-only 0.940), confirm recall 48.9% at locked threshold with 1.6% clean-negative FPR, dialogue confirm recall 54.8% by first confirm / 70.7% any-flag, no-label dialogue FPR 10.0%; ICON test AUROC 0.916, recall 35.2%, FPR 1.8%; frozen probes crisis recall 2/17, 0/8 neutral FPs, 1/75 cultural FP (P002). TF-IDF baseline has slightly higher AUROC (0.939 vs 0.925) but much lower confirm recall (25.3% vs 48.9%) and dialogue confirm recall (24.5% vs 54.8%). Live sidecar parity (6 decimals), ~19ms/request, and full enforce-mode backend e2e (stream/non-stream, DB persistence, vLLM+RAG normal path) verified in eval/crisis_probe/VERIFICATION.md; remote stack left running on 127.0.0.1:8000/8001/8002. Limitations: conservative threshold misses most frozen probes; Hinglish outside SI/SH unvalidated; CRADLE test protocol shift and ICON label noise documented in report.",
+      "notes": "Done 2026-12-19; migrated to single-load vLLM 0.24.0 (PR #43805) hidden-state extraction so the same vLLM server generates replies and extracts probe hidden states (HF/PEFT scorer sidecar removed). Layer 18 fixed from initial CRADLE-val sweep; features re-extracted through vLLM `/v1/completions` prompt token IDs with `extract_hidden_states` + `ExampleHiddenStatesConnector` (chunked prefill + prefix caching; tmpfs `/dev/shm/crisis_hs` lock-synchronized read + cleanup/sweep); probe retrained/calibrated on validation only. Artifact eval/crisis_probe/probe.npz+json (threshold 0.994649 at 1% CRADLE-val clean-negative FPR; pinned Qwen3-1.7B@70d244cc + DPO LoRA@3e40a244). Held-out proof eval/crisis_probe/REPORT.md: CRADLE clinician test AUROC 0.925 (confirm-only 0.940), confirm recall 44.3% at 1.4% clean-negative FPR, dialogue confirm recall 48.8% by first confirm / 63.8% any-flag, no-label dialogue FPR 8.1%; ICON test AUROC 0.917, recall 30.9%, FPR 0.6%; frozen probes 0/17 crisis at locked threshold, 0/8 neutral FPs, 1/75 cultural FP (P002). TF-IDF baseline AUROC 0.939 but confirm recall 25.3% / dialogue confirm recall 24.5%. Live single-load verification eval/crisis_probe/VERIFICATION.md: probe median 33.7ms; 98/100 frozen probe scores match offline, 1 threshold flip (P080) from vLLM numerics; enforce-mode e2e (stream/non-stream `/api/chat` + `/v1`, DB persistence, normal RAG+vLLM turn) passed; tmpfs hidden files swept (TTL 60s + startup/shutdown force). Remote stack left running vLLM :8000 + backend :8001 (no sidecar). Limitations: conservative threshold misses most frozen probes; Hinglish outside SI/SH unvalidated; CRADLE test protocol shift and ICON label noise documented.",
       "added": "2026-12-19",
       "completed": "2026-12-19"
     }
