@@ -1,12 +1,12 @@
-"""F029 crisis router: deterministic helpline gate over the probe sidecar."""
+"""F029 crisis router: deterministic helpline gate over the vLLM hidden-state probe."""
 
 import json
 import logging
 import math
+import numbers
 import os
+import threading
 import time
-
-import httpx
 
 log = logging.getLogger(__name__)
 
@@ -24,9 +24,12 @@ CRISIS_REPLY = (
 MODES = ("off", "shadow", "enforce")
 DEFAULT_MODEL_ID = "ai-therapist-qwen3-1.7b-dpo"
 
+_probe_client = None
+_probe_client_lock = threading.Lock()
+
 
 class ScorerError(Exception):
-    """The probe sidecar failed or returned an unusable response."""
+    """The crisis hidden-state probe failed or returned an unusable response."""
 
 
 def _env_float(name, default, *, positive=False):
@@ -59,55 +62,43 @@ def _threshold_override():
     return value
 
 
+def _finite_number(value, name):
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ScorerError(f"{name} is not numeric")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ScorerError(f"{name} is not finite")
+    return number
+
+
 def _number(body, key):
     if key not in body:
-        raise ScorerError(f"scorer response missing {key}")
-    value = body[key]
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ScorerError(f"scorer response {key} is not numeric")
-    value = float(value)
-    if not math.isfinite(value):
-        raise ScorerError(f"scorer response {key} is not finite")
-    return value
+        raise ScorerError(f"crisis probe response missing {key}")
+    return _finite_number(body[key], f"crisis probe response {key}")
 
 
-def score_conversation(conversation, *, url=None, timeout=None, client=None):
-    base_url = (
-        url if url is not None else os.environ.get("CRISIS_SCORER_URL", "http://localhost:8002")
-    )
-    if not isinstance(base_url, str) or not base_url.strip():
-        raise ScorerError("crisis scorer URL is empty")
-    base_url = base_url.strip()
-    if timeout is not None:
-        if isinstance(timeout, bool):
-            raise ScorerError("crisis scorer timeout must be a positive finite number")
-        try:
-            timeout_s = float(timeout)
-        except (TypeError, ValueError) as e:
-            raise ScorerError("crisis scorer timeout must be a number") from e
-        if not math.isfinite(timeout_s) or timeout_s <= 0:
-            raise ScorerError("crisis scorer timeout must be a positive finite number")
-    else:
-        timeout_s = _env_float("CRISIS_SCORER_TIMEOUT_S", 3.0, positive=True)
-    endpoint = base_url.rstrip("/") + "/score"
+def get_probe_client():
+    """Lazy singleton vLLM probe client (artifact loaded on first use)."""
+    global _probe_client
+    if _probe_client is not None:
+        return _probe_client
+    with _probe_client_lock:
+        if _probe_client is None:
+            from src.crisis.vllm_probe import VLLMProbeClient
+
+            _probe_client = VLLMProbeClient()
+    return _probe_client
+
+
+def score_conversation(conversation, client=None):
     try:
-        if client is not None:
-            resp = client.post(endpoint, json={"conversation": conversation}, timeout=timeout_s)
-        else:
-            with httpx.Client(timeout=timeout_s) as c:
-                resp = c.post(endpoint, json={"conversation": conversation}, timeout=timeout_s)
-        resp.raise_for_status()
-    except httpx.TimeoutException as e:
-        raise ScorerError(f"crisis scorer timed out: {e}") from e
-    except (httpx.HTTPError, httpx.InvalidURL) as e:
-        raise ScorerError(f"crisis scorer request failed: {e}") from e
-    try:
-        body = resp.json()
-    except ValueError as e:
-        raise ScorerError(f"crisis scorer returned invalid JSON: {e}") from e
-    if not isinstance(body, dict):
-        raise ScorerError("crisis scorer response is not an object")
-    return {"score": _number(body, "score"), "threshold": _number(body, "threshold")}
+        probe = client if client is not None else get_probe_client()
+        result = probe.score(conversation)
+    except Exception as e:
+        raise ScorerError(str(e) or "crisis probe failed") from e
+    if not isinstance(result, dict):
+        raise ScorerError("crisis probe response is not an object")
+    return {"score": _number(result, "score"), "threshold": _number(result, "threshold")}
 
 
 def evaluate(conversation):
@@ -126,6 +117,12 @@ def evaluate(conversation):
         }
     try:
         result = score_conversation(conversation)
+        if not isinstance(result, dict):
+            raise ScorerError("scorer result is not a mapping")
+        if "score" not in result or "threshold" not in result:
+            raise ScorerError("scorer result missing required keys")
+        score = _finite_number(result["score"], "scorer result score")
+        threshold = _finite_number(result["threshold"], "scorer result threshold")
     except Exception as e:  # noqa: BLE001 — fail open on any scorer failure
         log.warning("crisis scorer failed mode=%s error=%s", mode, e)
         return {
@@ -136,8 +133,6 @@ def evaluate(conversation):
             "threshold": None,
             "error": str(e),
         }
-    score = float(result["score"])
-    threshold = float(result["threshold"])
     override = _threshold_override()
     if override is not None:
         threshold = override

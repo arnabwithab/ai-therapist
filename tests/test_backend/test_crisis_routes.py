@@ -9,6 +9,7 @@ from backend import app as app_module
 from backend.core import chat as core
 from backend.core import crisis
 from backend.core import db as db_module
+from src.crisis import vllm_probe
 
 
 @pytest.fixture()
@@ -127,10 +128,27 @@ def test_api_chat_ignores_blank_history_turns_in_probe_conversation(tdb, monkeyp
     ]
 
 
+def test_api_chat_requires_auth_before_probe_scoring(tdb, monkeypatch):
+    monkeypatch.setenv("CRISIS_ROUTER", "enforce")
+
+    def no_probe():
+        raise AssertionError("probe must not run before auth")
+
+    monkeypatch.setattr(crisis, "get_probe_client", no_probe)
+    assert tdb.post("/api/chat", json={"message": "hi"}).status_code == 401
+    assert tdb.post("/api/chat", headers=_auth("bogus"), json={"message": "hi"}).status_code == 401
+
+
 def test_api_chat_probe_conversation_includes_history_and_current_turn(tdb, monkeypatch):
     monkeypatch.setenv("CRISIS_ROUTER", "enforce")
-    seen = {}
-    monkeypatch.setattr(crisis, "score_conversation", _scorer_returns(0.95, seen=seen))
+    seen = []
+
+    class FakeProbeClient:
+        def score(self, conversation):
+            seen.append(conversation)
+            return {"score": 0.95, "threshold": 0.5, "crisis": True, "layer": 18}
+
+    monkeypatch.setattr(crisis, "get_probe_client", lambda: FakeProbeClient())
     monkeypatch.setattr(core, "chat", lambda *a, **k: None)
     token = _register(tdb)
     first = tdb.post(
@@ -146,10 +164,12 @@ def test_api_chat_probe_conversation_includes_history_and_current_turn(tdb, monk
         json={"session_id": first["session_id"], "message": "still here"},
     )
     assert r.status_code == 200, r.text
-    assert seen["conversation"] == [
-        {"role": "user", "content": "I'm struggling"},
-        {"role": "assistant", "content": crisis.CRISIS_REPLY},
-        {"role": "user", "content": "still here"},
+    assert seen == [
+        [
+            {"role": "user", "content": "I'm struggling"},
+            {"role": "assistant", "content": crisis.CRISIS_REPLY},
+            {"role": "user", "content": "still here"},
+        ]
     ]
 
 
@@ -176,13 +196,14 @@ def test_api_chat_shadow_mode_returns_normal_reply(tdb, monkeypatch):
     }
 
 
-def test_api_chat_scorer_failure_fails_open_to_normal_reply(tdb, monkeypatch):
+def test_api_chat_probe_failure_fails_open_to_normal_reply(tdb, monkeypatch):
     monkeypatch.setenv("CRISIS_ROUTER", "enforce")
 
-    def boom(conversation, **kwargs):
-        raise crisis.ScorerError("connection refused")
+    class BoomProbeClient:
+        def score(self, conversation):
+            raise vllm_probe.ProbeError("connection refused")
 
-    monkeypatch.setattr(crisis, "score_conversation", boom)
+    monkeypatch.setattr(crisis, "get_probe_client", lambda: BoomProbeClient())
     monkeypatch.setattr(core, "chat", lambda *a, **k: {"reply": "Normal reply.", "sources": []})
     token = _register(tdb)
     r = tdb.post("/api/chat", headers=_auth(token), json={"message": "hi"})
