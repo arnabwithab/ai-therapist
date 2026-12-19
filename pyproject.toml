@@ -24,9 +24,9 @@ dev = [
 ]
 serving = [
     # GPU model server only; kept out of dev/CI. Installed on demand by `make model-server`.
-    # 0.23.0 is the first release with vLLM PR #43805 hidden-states extraction
+    # 0.24.0 is the first release with vLLM PR #43805 hidden-states extraction
     # improvements (chunked prefill + per-request hidden_states_path).
-    "vllm==0.23.0",
+    "vllm==0.24.0",
 ]
 crisis = [
     # F029 data + probe training/eval (vLLM runs extraction; tokenizer/transformers are main deps).
