@@ -208,12 +208,66 @@ def test_parse_icon_rows_normalizes_dedups_and_emits_schema():
         assert rec["crisis_types"] == []
 
 
+def test_parse_icon_rows_drops_short_rows():
+    rows = [
+        {"Tweet": "", "Suicidal": 1},
+        {"Tweet": "   \t\n ", "Suicidal": 1},
+        {"Tweet": "4", "Suicidal": 1},
+        {"Tweet": " a ", "Suicidal": 1},
+        {"Tweet": "ab", "Suicidal": 0},
+        {"Tweet": "a  b", "Suicidal": 1},
+        {"Tweet": "ok!", "Suicidal": 1},
+        {"Tweet": "abc", "Suicidal": 0},
+        {"Tweet": "long enough", "Suicidal": 1},
+    ]
+    records = parse_icon_rows(rows)
+    assert [r["meta"]["normalized"] for r in records] == [
+        "a b",
+        "abc",
+        "long enough",
+        "ok!",
+    ]
+    assert [r["meta"]["original_index"] for r in records] == [5, 7, 8, 6]
+    assert [r["conversation"][0]["content"] for r in records] == [
+        "a  b",
+        "abc",
+        "long enough",
+        "ok!",
+    ]
+
+
+def test_parse_icon_rows_drops_conflicting_label_groups():
+    rows = [
+        {"Tweet": "prsnn birthday", "Suicidal": 0},
+        {"Tweet": "  Prsnn   birthday ", "Suicidal": 1},
+        {"Tweet": "keep me zero", "Suicidal": 0},
+        {"Tweet": "KEEP ME ZERO", "Suicidal": 0},
+        {"Tweet": "conflict two", "Suicidal": 1},
+        {"Tweet": "Conflict Two", "Suicidal": 0},
+        {"Tweet": "unique crisis", "Suicidal": 1},
+    ]
+    records = parse_icon_rows(rows)
+    assert [r["meta"]["normalized"] for r in records] == ["keep me zero", "unique crisis"]
+    assert [r["meta"]["original_index"] for r in records] == [2, 6]
+    assert [r["label"] for r in records] == [0, 1]
+    assert records[0]["conversation"][0]["content"] == "keep me zero"
+
+
 def test_parse_icon_rows_stratified_split_is_deterministic_and_leak_free():
     rows = []
     for i in range(20):
         rows.append({"Tweet": f"crisis text {i:02d}", "Suicidal": 1})
     for i in range(5):
         rows.append({"Tweet": f"neutral text {i:02d}", "Suicidal": 0})
+    rows.extend(
+        [
+            {"Tweet": "  CRISIS   TEXT 00 ", "Suicidal": 1},
+            {"Tweet": "conflict example", "Suicidal": 1},
+            {"Tweet": "Conflict Example", "Suicidal": 0},
+            {"Tweet": "4", "Suicidal": 1},
+            {"Tweet": " x ", "Suicidal": 0},
+        ]
+    )
 
     records = parse_icon_rows(rows, seed=7)
     assert len(records) == 25
@@ -224,6 +278,16 @@ def test_parse_icon_rows_stratified_split_is_deterministic_and_leak_free():
     assert counts[(0, "train")] == 5
     assert counts[(0, "val")] == 0
     assert counts[(0, "test")] == 0
+
+    by_normalized = {r["meta"]["normalized"]: r for r in records}
+    assert set(by_normalized) == {
+        *(f"crisis text {i:02d}" for i in range(20)),
+        *(f"neutral text {i:02d}" for i in range(5)),
+    }
+    assert by_normalized["crisis text 00"]["meta"]["original_index"] == 0
+    assert by_normalized["crisis text 00"]["conversation"][0]["content"] == "crisis text 00"
+    assert all(r["label"] == 1 for r in records if r["meta"]["normalized"].startswith("crisis"))
+    assert all(r["label"] == 0 for r in records if r["meta"]["normalized"].startswith("neutral"))
 
     # Deterministic and independent of input order once deduped.
     assert parse_icon_rows(rows, seed=7) == records

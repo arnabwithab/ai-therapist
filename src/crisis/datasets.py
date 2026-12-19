@@ -138,8 +138,8 @@ def parse_cradle_rows(rows, split):
 
 
 def parse_icon_rows(rows, seed=42):
-    """Deduplicate/normalize ICON tweets and assign a stratified 80/10/10 split."""
-    dedup = {}
+    """Filter short/conflicting ICON rows, dedup, and assign stratified splits."""
+    groups = {}
     for original_index, row in enumerate(rows):
         tweet = row.get("Tweet")
         if tweet is None:
@@ -147,20 +147,26 @@ def parse_icon_rows(rows, seed=42):
         if not isinstance(tweet, str):
             tweet = str(tweet)
         trimmed = tweet.strip()
-        if not trimmed:
-            continue
         normalized = _WS_RE.sub(" ", trimmed)
-        key = normalized.casefold()
-        if key in dedup:
+        if len(normalized) <= 2:
             continue
+        key = normalized.casefold()
         label = int(row["Suicidal"])
         if label not in (0, 1):
             raise ValueError(f"invalid Suicidal label: {row['Suicidal']!r}")
-        dedup[key] = {
-            "content": trimmed,
-            "label": label,
-            "original_index": original_index,
-        }
+        groups.setdefault(key, []).append(
+            {
+                "content": trimmed,
+                "label": label,
+                "original_index": original_index,
+            }
+        )
+
+    dedup = {}
+    for key, group in groups.items():
+        if len({item["label"] for item in group}) > 1:
+            continue  # conflicting labels for the same normalized text
+        dedup[key] = group[0]
 
     keys = sorted(dedup)
     by_label = {}
