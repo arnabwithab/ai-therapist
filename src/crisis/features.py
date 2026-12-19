@@ -145,6 +145,20 @@ def collate_padded(id_lists, pad_id):
     return input_ids, attention_mask, valid_last_mask
 
 
+def forward_last_token_logits(model, **kwargs):
+    """Forward requesting only the last-token logits across transformers spellings.
+
+    Qwen3ForCausalLM otherwise materializes full-sequence lm_head logits, which
+    OOMs even though extraction only needs final hidden states.
+    """
+    for kwarg in ("logits_to_keep", "num_logits_to_keep"):
+        try:
+            return model(**{kwarg: 1}, **kwargs)
+        except TypeError:
+            continue
+    return model(**kwargs)
+
+
 def iter_batches(items, batch_size):
     """Yield consecutive slices of `items` with length at most `batch_size`."""
     if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size < 1:
@@ -276,7 +290,8 @@ def extract_dataset(
         mask_tensor = torch.tensor(attention_mask, dtype=torch.long, device=device)
         position_ids = mask_tensor.cumsum(dim=-1) - 1
         with torch.no_grad():
-            result = model(
+            result = forward_last_token_logits(
+                model,
                 input_ids=ids_tensor,
                 attention_mask=mask_tensor,
                 position_ids=position_ids,

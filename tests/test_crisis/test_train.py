@@ -9,6 +9,7 @@ from src.crisis import train as train_mod
 from src.crisis.features import (
     clean_filter_indices,
     collate_padded,
+    forward_last_token_logits,
     iter_batches,
     parse_layers_spec,
     sample_indices,
@@ -90,6 +91,57 @@ def test_parse_layers_spec_and_sampling_and_batching_helpers():
     assert list(iter_batches(list(range(5)), 2)) == [[0, 1], [2, 3], [4]]
     with pytest.raises(ValueError):
         list(iter_batches([1], 0))
+
+
+class _FakeModel:
+    def __init__(self, supported_kwargs):
+        self.supported_kwargs = set(supported_kwargs)
+        self.calls = []
+
+    def __call__(self, **kwargs):
+        self.calls.append(dict(kwargs))
+        if set(kwargs) - self.supported_kwargs:
+            unknown = sorted(set(kwargs) - self.supported_kwargs)
+            raise TypeError(f"unexpected keyword arguments: {unknown}")
+        return "output"
+
+
+def test_forward_last_token_logits_selects_supported_kwarg_and_keeps_hidden_state_flags():
+    base_kwargs = {
+        "input_ids": [1, 2],
+        "attention_mask": [1, 1],
+        "position_ids": [0, 1],
+        "output_hidden_states": True,
+        "use_cache": False,
+    }
+    common = set(base_kwargs)
+
+    model = _FakeModel(common | {"logits_to_keep"})
+    assert forward_last_token_logits(model, **base_kwargs) == "output"
+    assert len(model.calls) == 1
+    assert model.calls[0]["logits_to_keep"] == 1
+    assert "num_logits_to_keep" not in model.calls[0]
+    assert model.calls[0]["output_hidden_states"] is True
+    assert model.calls[0]["use_cache"] is False
+
+    model = _FakeModel(common | {"num_logits_to_keep"})
+    assert forward_last_token_logits(model, **base_kwargs) == "output"
+    assert len(model.calls) == 2
+    assert model.calls[0]["logits_to_keep"] == 1
+    assert "num_logits_to_keep" not in model.calls[0]
+    assert "logits_to_keep" not in model.calls[1]
+    assert model.calls[1]["num_logits_to_keep"] == 1
+    assert model.calls[1]["output_hidden_states"] is True
+    assert model.calls[1]["use_cache"] is False
+
+    model = _FakeModel(common)
+    assert forward_last_token_logits(model, **base_kwargs) == "output"
+    assert len(model.calls) == 3
+    for call in model.calls:
+        assert call["output_hidden_states"] is True
+        assert call["use_cache"] is False
+    assert "logits_to_keep" not in model.calls[2]
+    assert "num_logits_to_keep" not in model.calls[2]
 
 
 def test_collate_padded_left_pads_preserves_final_token_and_mask():
