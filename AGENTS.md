@@ -52,6 +52,7 @@ ai-therapist/
 │   ├── evals.md / evals-v2.md / evals-v2-results.md
 │   ├── prompt.md
 │   ├── citations.md
+│   ├── paper.md            # IEEE TAI paper guide — read first for any manuscript work
 │   └── report.md
 ├── chroma/              # Chroma persist dir (gitignored, rebuilt via make ingest)
 ├── Makefile
@@ -84,6 +85,7 @@ ai-therapist/
 Hosting undecided; persistent disk confirmed. Keep everything runnable with zero infra assumptions: embedded Chroma, local embeddings, embedded SQLite, no Docker requirement. If serving outgrows embedded mode, migrate to Qdrant (re-ingest, no RAG code rewrite).
 
 ## Agent Guidelines
+- **Paper work:** read and follow `docs/paper.md` before any work on the manuscript (`paper/`), including title/abstract, formatting, citations, figures, ethics wording, compilation, or Overleaf/submission files. It is the single source of truth for venue rules, current claims/numbers, references, anonymity, and build workflow.
 - Always run `make style` before considering code done; `make test` after changes
 - Always use `uv`, never pip
 - Keep `docs/features.json` current: flip a feature/subtask status, refresh `last_updated` and the `summary` counts whenever work lands
