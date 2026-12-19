@@ -9,7 +9,7 @@ _ALLOWED_ROLES = {"user", "assistant"}
 
 
 def build_probe_messages(conversation):
-    """Validate conversation and prepend the canonical probe system prompt."""
+    """Skip blank turns, validate the rest, and prepend the probe system prompt."""
     if not conversation:
         raise ValueError("conversation must be non-empty")
     normalized = []
@@ -18,13 +18,17 @@ def build_probe_messages(conversation):
             raise TypeError("conversation messages must be dicts")
         if "role" not in message or "content" not in message:
             raise ValueError("each message needs role and content")
-        role = message["role"]
         content = message["content"]
+        if isinstance(content, str) and not content.strip():
+            continue
+        role = message["role"]
         if not isinstance(role, str) or role not in _ALLOWED_ROLES:
             raise ValueError(f"invalid role: {role!r}")
         if not isinstance(content, str) or not content.strip():
             raise ValueError("message content must be a non-empty string")
         normalized.append({"role": role, "content": content})
+    if not normalized:
+        raise ValueError("conversation has no non-blank messages")
     return [{"role": "system", "content": PROBE_SYSTEM_PROMPT}] + normalized
 
 
@@ -46,6 +50,11 @@ def render_probe_text(tokenizer, conversation, max_tokens=1024):
             tokenize=False,
             add_generation_prompt=True,
         )
+    # Bound tokenizer input so pathologically long histories cannot cause
+    # unbounded CPU/memory work on the scoring sidecar.
+    char_limit = max_tokens * 16
+    if len(text) > char_limit:
+        text = text[-char_limit:]
     ids = list(tokenizer(text, add_special_tokens=False)["input_ids"])
     if len(ids) > max_tokens:
         ids = ids[-max_tokens:]

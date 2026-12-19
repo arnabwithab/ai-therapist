@@ -130,8 +130,8 @@ crisis-train: ## F029: train layer-wise linear probe, select layer/threshold on 
 crisis-eval: ## F029: held-out evaluation + TF-IDF baseline + proof report (eval/crisis_probe/REPORT.md)
 	uv run --group crisis python -m src.crisis.eval_probe --artifact models/crisis_probe/probe.npz --features-dir data/crisis/features --records-dir data/crisis/processed --out-json data/crisis/eval/report.json --out-md eval/crisis_probe/REPORT.md
 
-crisis-score-server: ## F029: run the probe scoring sidecar on :8002 (needs models/crisis_probe/probe.npz)
-	uv run --group serving --group crisis uvicorn src.crisis.server:app --host 0.0.0.0 --port 8002
+crisis-score-server: ## F029: run the probe scoring sidecar on 127.0.0.1:8002 (needs models/crisis_probe/probe.npz)
+	uv run --group serving --group crisis uvicorn src.crisis.server:app --host 127.0.0.1 --port 8002
 
 model-server-crisis: ## F029: serve our DPO model on :8000 leaving VRAM for the crisis scorer sidecar
 	uv sync --group serving --group crisis --frozen

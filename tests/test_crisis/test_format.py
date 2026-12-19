@@ -73,6 +73,33 @@ def test_system_prompt_is_short_neutral_and_free_of_banned_content():
         assert banned not in lower
 
 
+def test_build_probe_messages_skips_blank_turns():
+    conversation = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "  \n\t "},
+        {"role": "invalid-role", "content": "   "},
+        {"role": "user", "content": ""},
+        {"role": "assistant", "content": "actual reply"},
+        {"role": "user", "content": "thanks"},
+    ]
+    messages = build_probe_messages(conversation)
+    assert messages == [
+        {"role": "system", "content": PROBE_SYSTEM_PROMPT},
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "actual reply"},
+        {"role": "user", "content": "thanks"},
+    ]
+
+
+def test_build_probe_messages_rejects_all_blank_conversation():
+    conversation = [
+        {"role": "user", "content": ""},
+        {"role": "assistant", "content": "  \n\t "},
+    ]
+    with pytest.raises(ValueError):
+        build_probe_messages(conversation)
+
+
 def test_build_probe_messages_prepends_system_and_copies_conversation():
     conversation = [
         {"role": "user", "content": "I feel awful today."},
@@ -146,6 +173,33 @@ def test_render_probe_text_keeps_last_tokens_when_truncating():
     )
     assert result["input_ids"] == list(range(90, 100))
     assert result["attention_mask"] == [1] * 10
+
+
+def test_render_probe_text_bounds_huge_conversation_before_tokenizing():
+    conversation = []
+    for i in range(250):
+        conversation.append({"role": "user", "content": f"turn-{i} " + "x" * 195})
+        conversation.append({"role": "assistant", "content": f"reply-{i} " + "y" * 195})
+    tail_content = "tail-marker " + "word " * 37
+    conversation.append({"role": "user", "content": tail_content})
+
+    tokenizer = FakeTokenizer()
+    max_tokens = 32
+    result = render_probe_text(tokenizer, conversation, max_tokens=max_tokens)
+
+    assert len(result["input_ids"]) == max_tokens
+    assert len(result["attention_mask"]) == max_tokens
+    assert len(tokenizer.encode_calls) == 1
+    encoded_text = tokenizer.encode_calls[0]["text"]
+    assert len(encoded_text) == max_tokens * 16
+    assert "tail-marker" in encoded_text
+    assert encoded_text.endswith("[/user]<assistant>")
+    assert tokenizer.template_calls[0]["messages"][-1] == {
+        "role": "user",
+        "content": tail_content,
+    }
+    n_words = len(encoded_text.split())
+    assert result["input_ids"] == list(range(n_words - max_tokens + 1, n_words + 1))
 
 
 def test_render_probe_text_does_not_truncate_when_within_limit():
