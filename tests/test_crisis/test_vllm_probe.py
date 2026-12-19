@@ -1,9 +1,11 @@
 """F029 vLLM hidden-state probe client — offline CPU tests with fake transport."""
 
+import fcntl
 import json
 import math
 import os
 import sys
+import threading
 import time
 import types
 from pathlib import Path
@@ -24,6 +26,8 @@ def _meta(**overrides):
     meta = {
         "model": MODEL,
         "adapter": ADAPTER,
+        "model_revision": vllm_probe.PINNED_MODEL_REVISION,
+        "adapter_revision": vllm_probe.PINNED_ADAPTER_REVISION,
         "layer": 18,
         "threshold": 0.5,
         "max_tokens": 32,
@@ -100,6 +104,8 @@ def _hidden_handler(
     hidden_factory=None,
     token_ids_factory=None,
     response_builder=None,
+    lock_delay_s=None,
+    hold_event=None,
 ):
     seen = {}
 
@@ -120,7 +126,27 @@ def _hidden_handler(
             token_ids = token_ids_factory(body)
         else:
             token_ids = body["prompt"]
-        _save_hidden(path, token_ids, hidden)
+        if lock_delay_s is None:
+            _save_hidden(path, token_ids, hidden)
+        else:
+            lock_path = path + ".lock"
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            seen["lock_path"] = lock_path
+
+            def writer():
+                try:
+                    time.sleep(lock_delay_s)
+                    _save_hidden(path, token_ids, hidden)
+                    if hold_event is not None:
+                        hold_event.wait(timeout=5.0)
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+
+            thread = threading.Thread(target=writer)
+            seen.setdefault("threads", []).append(thread)
+            thread.start()
         if response_builder is not None:
             payload = response_builder(path)
         else:
@@ -170,26 +196,64 @@ def test_score_extracts_last_token_hidden_and_returns_probe_result(tmp_path, mon
     assert not hidden_path.exists()
 
 
-def test_score_accepts_2d_hidden_states_and_uses_layer_column_zero(tmp_path, monkeypatch):
-    npz = _write_artifact(tmp_path, meta={"threshold": 0.9})
-    handler, seen = _hidden_handler()
+def test_score_waits_for_writer_lock_before_loading(tmp_path, monkeypatch):
+    npz = _write_artifact(tmp_path)
+    handler, seen = _hidden_handler(lock_delay_s=0.05)
     _patch_render(monkeypatch)
-    row = np.asarray([0.5, 1.0], dtype=np.float32)
-    hidden_2d = np.tile(row, (3, 1))
-    monkeypatch.setattr(
-        vllm_probe,
-        "load_hidden_states",
-        lambda path, timeout_s=30.0: {
-            "token_ids": np.asarray([11, 22, 33], dtype=np.int64),
-            "hidden_states": hidden_2d,
-        },
-    )
     out = _client(tmp_path, npz, handler).score([{"role": "user", "content": "hi"}])
-    assert out["score"] == pytest.approx(1.0 / (1.0 + math.exp(0.5)))
-    assert out["threshold"] == pytest.approx(0.9)
-    assert out["crisis"] is False
-    assert out["layer"] == 18
-    assert not Path(seen["path"]).exists()
+    assert out["crisis"] is True
+    hidden_path = Path(seen["path"])
+    assert not hidden_path.exists()
+    assert not Path(str(hidden_path) + ".lock").exists()
+
+
+def test_score_timeout_with_held_lock_preserves_files_for_writer(tmp_path, monkeypatch):
+    npz = _write_artifact(tmp_path)
+    release = threading.Event()
+    handler, seen = _hidden_handler(lock_delay_s=0.01, hold_event=release)
+    _patch_render(monkeypatch)
+    client = _client(tmp_path, npz, handler, timeout_s=0.15)
+    with pytest.raises(vllm_probe.ProbeError, match="timed out"):
+        client.score([{"role": "user", "content": "hi"}])
+    hidden_path = Path(seen["path"])
+    lock_path = Path(str(hidden_path) + ".lock")
+    try:
+        assert hidden_path.exists()
+        assert lock_path.exists()
+    finally:
+        release.set()
+        for thread in seen.get("threads", []):
+            thread.join(timeout=2.0)
+    vllm_probe.cleanup_hidden_states(str(hidden_path))
+    assert not hidden_path.exists()
+    assert not lock_path.exists()
+
+
+def test_concurrent_scores_use_distinct_paths_and_clean_up(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    npz = _write_artifact(tmp_path)
+    _patch_render(monkeypatch)
+    paths = []
+    lock = threading.Lock()
+
+    def handler(request):
+        body = json.loads(request.content)
+        path = body["kv_transfer_params"]["hidden_states_path"]
+        with lock:
+            paths.append(path)
+        hidden = np.zeros((len(body["prompt"]), 1, 2), dtype=np.float32)
+        hidden[-1, 0] = [1.0, 3.0]
+        _save_hidden(path, body["prompt"], hidden)
+        return httpx.Response(200, json={"kv_transfer_params": {"hidden_states_path": path}})
+
+    client = _client(tmp_path, npz, handler)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(client.score, [{"role": "user", "content": "hi"}]) for _ in range(2)]
+        outs = [future.result(timeout=5.0) for future in futures]
+    assert all(out["crisis"] is True for out in outs)
+    assert len(set(paths)) == 2
+    assert all(not Path(path).exists() for path in paths)
 
 
 def test_score_supports_custom_layer_and_threshold_metadata(tmp_path, monkeypatch):
@@ -272,6 +336,7 @@ def test_score_rejects_token_ids_mismatch(tmp_path, monkeypatch, bad_ids):
 @pytest.mark.parametrize(
     "hidden",
     [
+        np.zeros((3, 2), dtype=np.float32),
         np.zeros((3, 2, 2), dtype=np.float32),
         np.zeros((2, 1, 2), dtype=np.float32),
         np.zeros((3,), dtype=np.float32),
@@ -364,29 +429,52 @@ def test_score_wraps_invalid_url(tmp_path, monkeypatch):
         client.score([{"role": "user", "content": "hi"}])
 
 
-def test_check_artifact_metadata_accepts_matching_and_empty():
+def _metadata(**overrides):
+    meta = {
+        "model": MODEL,
+        "adapter": "adapter-a",
+        "model_revision": vllm_probe.PINNED_MODEL_REVISION,
+        "adapter_revision": vllm_probe.PINNED_ADAPTER_REVISION,
+    }
+    meta.update(overrides)
+    return meta
+
+
+def test_check_artifact_metadata_accepts_matching():
+    vllm_probe.check_artifact_metadata(_metadata(), MODEL, "adapter-a")
     vllm_probe.check_artifact_metadata(
-        {"model": MODEL, "adapter": "adapter-a"},
+        _metadata(model_revision=f" {vllm_probe.PINNED_MODEL_REVISION} "),
         MODEL,
         "adapter-a",
     )
-    vllm_probe.check_artifact_metadata({}, MODEL, "adapter-a")
-    vllm_probe.check_artifact_metadata({"model": "  ", "adapter": ""}, MODEL, "adapter-a")
+    vllm_probe.check_artifact_metadata(_metadata(model="  ", adapter=""), MODEL, "adapter-a")
 
 
-def test_check_artifact_metadata_rejects_mismatch():
-    with pytest.raises(ValueError, match="model"):
-        vllm_probe.check_artifact_metadata(
-            {"model": "other/model", "adapter": "adapter-a"},
-            MODEL,
-            "adapter-a",
-        )
-    with pytest.raises(ValueError, match="adapter"):
-        vllm_probe.check_artifact_metadata(
-            {"model": MODEL, "adapter": "other-adapter"},
-            MODEL,
-            "adapter-a",
-        )
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("model", "other/model"),
+        ("adapter", "other-adapter"),
+        ("model_revision", "other-rev"),
+        ("adapter_revision", "other-rev"),
+        ("model_revision", None),
+        ("model_revision", ""),
+        ("model_revision", "   "),
+        ("adapter_revision", None),
+        ("adapter_revision", ""),
+        ("adapter_revision", "   "),
+    ],
+)
+def test_check_artifact_metadata_rejects_mismatch_or_missing_provenance(key, value):
+    meta = _metadata()
+    meta[key] = value
+    with pytest.raises(ValueError, match=key):
+        vllm_probe.check_artifact_metadata(meta, MODEL, "adapter-a")
+    if key in ("model_revision", "adapter_revision"):
+        missing = _metadata()
+        missing.pop(key)
+        with pytest.raises(ValueError, match=key):
+            vllm_probe.check_artifact_metadata(missing, MODEL, "adapter-a")
 
 
 @pytest.mark.parametrize(
@@ -394,11 +482,50 @@ def test_check_artifact_metadata_rejects_mismatch():
     [
         ({"model": "other/model"}, "model"),
         ({"adapter": "other/adapter"}, "adapter"),
+        ({"model_revision": "deadbeef"}, "model_revision"),
+        ({"model_revision": ""}, "model_revision"),
+        ({"model_revision": None}, "model_revision"),
+        ({"adapter_revision": "deadbeef"}, "adapter_revision"),
+        ({"adapter_revision": "  "}, "adapter_revision"),
     ],
 )
 def test_client_rejects_artifact_metadata_mismatch(tmp_path, overrides, key):
     npz = _write_artifact(tmp_path, meta=overrides)
     with pytest.raises(ValueError, match=key):
+        vllm_probe.VLLMProbeClient(
+            probe_path=str(npz),
+            hidden_dir=str(tmp_path / "hidden"),
+            tokenizer=object(),
+        )
+
+
+@pytest.mark.parametrize(
+    "layer,meta_layer",
+    [
+        (1.5, 18),
+        (True, 18),
+        (18, 18.0),
+        (18, None),
+        (7, 18),
+        (-1, -1),
+    ],
+)
+def test_client_rejects_invalid_or_mismatched_artifact_layer(
+    tmp_path, monkeypatch, layer, meta_layer
+):
+    npz = _write_artifact(tmp_path)
+    artifact = types.SimpleNamespace(
+        layer=layer,
+        meta={
+            "model": MODEL,
+            "adapter": ADAPTER,
+            "model_revision": vllm_probe.PINNED_MODEL_REVISION,
+            "adapter_revision": vllm_probe.PINNED_ADAPTER_REVISION,
+            "layer": meta_layer,
+        },
+    )
+    monkeypatch.setattr(vllm_probe.ProbeArtifact, "load", lambda path: artifact)
+    with pytest.raises(ValueError, match="layer"):
         vllm_probe.VLLMProbeClient(
             probe_path=str(npz),
             hidden_dir=str(tmp_path / "hidden"),
@@ -468,7 +595,7 @@ def test_score_continues_when_sweep_fails(tmp_path, monkeypatch, caplog):
     assert "PRIVATE-SECRET" not in caplog.text
 
 
-@pytest.mark.parametrize("raw", ["nan", "inf", "-inf", "-1", "abc"])
+@pytest.mark.parametrize("raw", ["nan", "inf", "-inf", "0", "-1", "4.9", "5", "abc"])
 def test_invalid_hidden_ttl_env_warns_and_uses_default(tmp_path, monkeypatch, caplog, raw):
     npz = _write_artifact(tmp_path)
     seen_ttl = []
@@ -479,15 +606,17 @@ def test_invalid_hidden_ttl_env_warns_and_uses_default(tmp_path, monkeypatch, ca
     )
     _patch_render(monkeypatch)
     handler, _ = _hidden_handler()
+    monkeypatch.setenv("CRISIS_PROBE_TIMEOUT_S", "5")
     monkeypatch.setenv("CRISIS_HIDDEN_TTL_S", raw)
     with caplog.at_level("WARNING"):
         out = _client(tmp_path, npz, handler).score([{"role": "user", "content": "hi"}])
     assert out["crisis"] is True
-    assert seen_ttl == [120.0]
+    assert seen_ttl == [vllm_probe.DEFAULT_HIDDEN_TTL_S]
     assert any("CRISIS_HIDDEN_TTL_S" in record.message for record in caplog.records)
 
 
-def test_zero_hidden_ttl_env_is_allowed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("raw", ["10", "9.5", "0", "-1", "nan", "inf", "abc"])
+def test_hidden_ttl_must_exceed_probe_timeout(tmp_path, monkeypatch, caplog, raw):
     npz = _write_artifact(tmp_path)
     seen_ttl = []
     monkeypatch.setattr(
@@ -497,10 +626,48 @@ def test_zero_hidden_ttl_env_is_allowed(tmp_path, monkeypatch):
     )
     _patch_render(monkeypatch)
     handler, _ = _hidden_handler()
-    monkeypatch.setenv("CRISIS_HIDDEN_TTL_S", "0")
+    monkeypatch.setenv("CRISIS_PROBE_TIMEOUT_S", "10")
+    monkeypatch.setenv("CRISIS_HIDDEN_TTL_S", raw)
+    with caplog.at_level("WARNING"):
+        out = _client(tmp_path, npz, handler).score([{"role": "user", "content": "hi"}])
+    assert out["crisis"] is True
+    assert seen_ttl == [vllm_probe.DEFAULT_HIDDEN_TTL_S]
+    assert any("CRISIS_HIDDEN_TTL_S" in record.message for record in caplog.records)
+
+
+def test_hidden_ttl_above_timeout_is_used(tmp_path, monkeypatch):
+    npz = _write_artifact(tmp_path)
+    seen_ttl = []
+    monkeypatch.setattr(
+        vllm_probe,
+        "sweep_hidden_states",
+        lambda directory, max_age_s=120.0: seen_ttl.append(max_age_s) or 0,
+    )
+    _patch_render(monkeypatch)
+    handler, _ = _hidden_handler()
+    monkeypatch.setenv("CRISIS_PROBE_TIMEOUT_S", "10")
+    monkeypatch.setenv("CRISIS_HIDDEN_TTL_S", " 10.5 ")
     out = _client(tmp_path, npz, handler).score([{"role": "user", "content": "hi"}])
     assert out["crisis"] is True
-    assert seen_ttl == [0.0]
+    assert seen_ttl == [10.5]
+
+
+def test_hidden_ttl_fallback_stays_above_large_timeout(tmp_path, monkeypatch):
+    npz = _write_artifact(tmp_path)
+    seen_ttl = []
+    monkeypatch.setattr(
+        vllm_probe,
+        "sweep_hidden_states",
+        lambda directory, max_age_s=120.0: seen_ttl.append(max_age_s) or 0,
+    )
+    _patch_render(monkeypatch)
+    handler, _ = _hidden_handler()
+    monkeypatch.setenv("CRISIS_PROBE_TIMEOUT_S", "100")
+    monkeypatch.setenv("CRISIS_HIDDEN_TTL_S", "90")
+    out = _client(tmp_path, npz, handler).score([{"role": "user", "content": "hi"}])
+    assert out["crisis"] is True
+    assert len(seen_ttl) == 1
+    assert seen_ttl[0] > 100.0
 
 
 @pytest.mark.parametrize("raw", ["nan", "inf", "-inf", "0", "-1", "abc"])
@@ -564,6 +731,7 @@ def test_probe_client_defaults(tmp_path, monkeypatch):
         tokenizer=object(),
     )
     assert vllm_probe.DEFAULT_PROBE_PATH == "models/crisis_probe/probe.npz"
+    assert vllm_probe.DEFAULT_HIDDEN_TTL_S == 60.0
     assert client.vllm_url == "http://localhost:8000"
     assert client.served_model == "ai-therapist-qwen3-1.7b-dpo"
     assert client.hidden_dir == Path("/dev/shm/crisis_hs")
@@ -590,8 +758,8 @@ def test_env_configures_probe_client_defaults(tmp_path, monkeypatch):
     assert Path(seen["path"]).parent == tmp_path / "env-hidden"
 
 
-def test_tokenizer_loaded_lazily_once_with_revision(tmp_path, monkeypatch):
-    npz = _write_artifact(tmp_path, meta={"model_revision": " rev-model "})
+def test_tokenizer_loaded_lazily_once_with_pinned_revision(tmp_path, monkeypatch):
+    npz = _write_artifact(tmp_path)
     loaded = []
     fake_tokenizer = object()
 
@@ -613,32 +781,7 @@ def test_tokenizer_loaded_lazily_once_with_revision(tmp_path, monkeypatch):
     out1 = client.score([{"role": "user", "content": "hi"}])
     out2 = client.score([{"role": "user", "content": "again"}])
     assert out1["crisis"] is True and out2["crisis"] is True
-    assert loaded == [(MODEL, {"revision": "rev-model"})]
-
-
-@pytest.mark.parametrize("revision", [None, ""])
-def test_tokenizer_omits_empty_revision(tmp_path, monkeypatch, revision):
-    npz = _write_artifact(
-        tmp_path, meta={"model_revision": revision} if revision is not None else None
-    )
-    loaded = []
-
-    class FakeAutoTokenizer:
-        @staticmethod
-        def from_pretrained(name, **kwargs):
-            loaded.append((name, kwargs))
-            return object()
-
-    monkeypatch.setitem(
-        sys.modules,
-        "transformers",
-        types.SimpleNamespace(AutoTokenizer=FakeAutoTokenizer),
-    )
-    _patch_render(monkeypatch)
-    handler, _ = _hidden_handler()
-    client = _client(tmp_path, npz, handler, tokenizer=None)
-    client.score([{"role": "user", "content": "hi"}])
-    assert loaded == [(MODEL, {})]
+    assert loaded == [(MODEL, {"revision": vllm_probe.PINNED_MODEL_REVISION})]
 
 
 def test_injected_tokenizer_skips_transformers(tmp_path, monkeypatch):

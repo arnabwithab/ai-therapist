@@ -1,6 +1,8 @@
 """F029-5 crisis routing through /api/chat and /v1/chat/completions."""
 
 import json
+import os
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -328,3 +330,22 @@ def test_v1_completions_probe_uses_roles_up_to_current_user_turn(tdb, monkeypatc
         {"role": "assistant", "content": "second"},
         {"role": "user", "content": "third"},
     ]
+
+
+def test_app_lifespan_sweeps_hidden_files_on_startup_and_shutdown(tmp_path, monkeypatch):
+    hidden_dir = tmp_path / "hidden"
+    hidden_dir.mkdir()
+    old = hidden_dir / "old.safetensors"
+    old.write_bytes(b"old")
+    old_time = time.time() - 3600
+    os.utime(old, (old_time, old_time))
+    fresh = hidden_dir / "fresh.safetensors"
+    fresh.write_bytes(b"fresh")
+    monkeypatch.setenv("CRISIS_HIDDEN_DIR", str(hidden_dir))
+    with TestClient(app_module.app) as client:
+        assert client.get("/health").status_code == 200
+        assert not old.exists()
+        assert not fresh.exists()
+        during = hidden_dir / "during.safetensors"
+        during.write_bytes(b"during")
+    assert not during.exists()

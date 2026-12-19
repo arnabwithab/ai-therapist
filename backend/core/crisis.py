@@ -8,6 +8,13 @@ import os
 import threading
 import time
 
+from src.crisis.hidden_state_io import sweep_hidden_states
+from src.crisis.vllm_probe import (
+    DEFAULT_HIDDEN_DIR,
+    hidden_ttl_s,
+    probe_timeout_s,
+)
+
 log = logging.getLogger(__name__)
 
 CRISIS_REPLY = (
@@ -30,21 +37,6 @@ _probe_client_lock = threading.Lock()
 
 class ScorerError(Exception):
     """The crisis hidden-state probe failed or returned an unusable response."""
-
-
-def _env_float(name, default, *, positive=False):
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        value = float(raw)
-    except ValueError:
-        log.warning("invalid %s=%r; using %s", name, raw, default)
-        return default
-    if not math.isfinite(value) or (positive and value <= 0):
-        log.warning("invalid %s=%r; using %s", name, raw, default)
-        return default
-    return value
 
 
 def _threshold_override():
@@ -77,6 +69,19 @@ def _number(body, key):
     return _finite_number(body[key], f"crisis probe response {key}")
 
 
+def sweep_hidden_files(force=False):
+    """Best-effort sweep of unread vLLM hidden-state files in the shared dir."""
+    directory = os.environ.get("CRISIS_HIDDEN_DIR", "").strip() or DEFAULT_HIDDEN_DIR
+    timeout_s = probe_timeout_s()
+    ttl = hidden_ttl_s(timeout_s)
+    max_age_s = 0.0 if force else ttl
+    try:
+        return sweep_hidden_states(directory, max_age_s=max_age_s)
+    except Exception as e:  # noqa: BLE001 - best-effort cleanup
+        log.warning("crisis hidden-state sweep failed: %s", e)
+        return 0
+
+
 def get_probe_client():
     """Lazy singleton vLLM probe client (artifact loaded on first use)."""
     global _probe_client
@@ -102,6 +107,10 @@ def score_conversation(conversation, client=None):
 
 
 def evaluate(conversation):
+    try:
+        sweep_hidden_files()
+    except Exception as e:  # noqa: BLE001 - cleanup must never block routing
+        log.warning("crisis hidden-state sweep failed: %s", e)
     raw_mode = os.environ.get("CRISIS_ROUTER", "off").strip().lower()
     mode = raw_mode if raw_mode in MODES else "off"
     if raw_mode not in MODES:

@@ -2,8 +2,10 @@
 
 import itertools
 import json
+import logging
 import time
 import uuid
+from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -13,7 +15,25 @@ from pydantic import BaseModel
 from backend.core import chat as core
 from backend.core import crisis, db
 
-app = FastAPI(title="ai-therapist")
+log = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    try:
+        crisis.sweep_hidden_files(force=True)
+    except Exception as e:  # noqa: BLE001 - startup cleanup is best-effort
+        log.warning("crisis hidden-state cleanup failed: %s", e)
+    try:
+        yield
+    finally:
+        try:
+            crisis.sweep_hidden_files(force=True)
+        except Exception as e:  # noqa: BLE001 - shutdown cleanup is best-effort
+            log.warning("crisis hidden-state cleanup failed: %s", e)
+
+
+app = FastAPI(title="ai-therapist", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,

@@ -5,8 +5,6 @@ import pytest
 _CRISIS_ENV_VARS = (
     "CRISIS_ROUTER",
     "CRISIS_THRESHOLD",
-    "CRISIS_SCORER_URL",
-    "CRISIS_SCORER_TIMEOUT_S",
     "CRISIS_PROBE_PATH",
     "CRISIS_HIDDEN_DIR",
     "CRISIS_HIDDEN_TTL_S",
@@ -15,6 +13,7 @@ _CRISIS_ENV_VARS = (
 
 
 @pytest.fixture(autouse=True)
-def _clear_crisis_env(monkeypatch):
+def _clear_crisis_env(monkeypatch, tmp_path):
     for name in _CRISIS_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CRISIS_HIDDEN_DIR", str(tmp_path / "crisis_hs"))

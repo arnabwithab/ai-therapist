@@ -28,7 +28,9 @@ DEFAULT_SERVED_MODEL = "ai-therapist-qwen3-1.7b-dpo"
 DEFAULT_VLLM_URL = "http://localhost:8000"
 DEFAULT_HIDDEN_DIR = "/dev/shm/crisis_hs"
 DEFAULT_TIMEOUT_S = 5.0
-DEFAULT_HIDDEN_TTL_S = 120.0
+DEFAULT_HIDDEN_TTL_S = 60.0
+PINNED_MODEL_REVISION = "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+PINNED_ADAPTER_REVISION = "3e40a244312516ed8cd8da4d0c29d87c1c2fe6a9"
 
 
 class ProbeError(Exception):
@@ -43,7 +45,7 @@ def _clean_meta(value):
 
 
 def check_artifact_metadata(meta, model_name, adapter_name):
-    """Reject artifacts trained for a different base model or adapter."""
+    """Reject artifacts for another model/adapter or without pinned provenance."""
     for key, expected in (("model", model_name), ("adapter", adapter_name)):
         recorded = _clean_meta(meta.get(key))
         expected_clean = _clean_meta(expected)
@@ -51,6 +53,35 @@ def check_artifact_metadata(meta, model_name, adapter_name):
             raise ValueError(
                 f"probe artifact {key} {recorded!r} does not match configured " f"{expected!r}"
             )
+    for key, expected in (
+        ("model_revision", PINNED_MODEL_REVISION),
+        ("adapter_revision", PINNED_ADAPTER_REVISION),
+    ):
+        recorded = _clean_meta(meta.get(key))
+        if recorded is None:
+            raise ValueError(f"probe artifact missing {key}")
+        if recorded != expected:
+            raise ValueError(
+                f"probe artifact {key} {recorded!r} does not match required {expected!r}"
+            )
+
+
+def _validate_artifact_layer(artifact):
+    # The vLLM server's eagle_aux_hidden_state_layer_ids must include exactly
+    # artifact.layer (Makefile CRISIS_LAYERS=18 serves layer 18).
+    layer = artifact.layer
+    if isinstance(layer, bool) or not isinstance(layer, int) or layer < 0:
+        raise ValueError("probe artifact layer must be a non-negative integer")
+    meta = artifact.meta if isinstance(artifact.meta, dict) else {}
+    meta_layer = meta.get("layer")
+    if isinstance(meta_layer, bool) or not isinstance(meta_layer, int):
+        raise ValueError(  # noqa: TRY004 - provenance validation uses ValueError
+            "probe metadata layer must be an integer"
+        )
+    if layer != meta_layer:
+        raise ValueError(
+            f"probe artifact layer {layer!r} does not match metadata layer {meta_layer!r}"
+        )
 
 
 def _resolve_str(label, value, env_name, default):
@@ -74,7 +105,7 @@ def _validate_timeout(value):
     return timeout
 
 
-def _env_float(name, default, *, positive=False, nonnegative=False):
+def _env_float(name, default, *, positive=False):
     raw = os.environ.get(name, "").strip()
     if not raw:
         return default
@@ -83,9 +114,31 @@ def _env_float(name, default, *, positive=False, nonnegative=False):
     except ValueError:
         log.warning("invalid %s=%r; using %s", name, raw, default)
         return default
-    if not math.isfinite(value) or (positive and value <= 0) or (nonnegative and value < 0):
+    if not math.isfinite(value) or (positive and value <= 0):
         log.warning("invalid %s=%r; using %s", name, raw, default)
         return default
+    return value
+
+
+def probe_timeout_s():
+    """Resolve the probe timeout env, warning and falling back on invalid values."""
+    return _env_float("CRISIS_PROBE_TIMEOUT_S", DEFAULT_TIMEOUT_S, positive=True)
+
+
+def hidden_ttl_s(timeout_s):
+    """Resolve hidden-state sweep TTL; must exceed the probe wait timeout."""
+    fallback = max(DEFAULT_HIDDEN_TTL_S, timeout_s * 2.0)
+    raw = os.environ.get("CRISIS_HIDDEN_TTL_S", "").strip()
+    if not raw:
+        return fallback
+    try:
+        value = float(raw)
+    except ValueError:
+        log.warning("invalid CRISIS_HIDDEN_TTL_S=%r; using %s", raw, fallback)
+        return fallback
+    if not math.isfinite(value) or value <= timeout_s:
+        log.warning("invalid CRISIS_HIDDEN_TTL_S=%r; using %s", raw, fallback)
+        return fallback
     return value
 
 
@@ -110,19 +163,13 @@ def _extract_last_token_hidden(payload, input_ids):
     if hidden.dtype == np.bool_ or not np.issubdtype(hidden.dtype, np.floating):
         raise ProbeError("probe hidden_states must be a floating array")
     token_count = expected_ids.shape[0]
-    if hidden.ndim == 3:
-        if hidden.shape[0] != token_count or hidden.shape[1] != 1 or hidden.shape[2] < 1:
-            raise ProbeError(f"probe hidden_states shape {hidden.shape} is invalid")
-    elif hidden.ndim == 2:
-        if hidden.shape[0] != token_count or hidden.shape[1] < 1:
-            raise ProbeError(f"probe hidden_states shape {hidden.shape} is invalid")
-    else:
+    if hidden.ndim != 3:
+        raise ProbeError(f"probe hidden_states shape {hidden.shape} is invalid")
+    if hidden.shape[0] != token_count or hidden.shape[1] != 1 or hidden.shape[2] < 1:
         raise ProbeError(f"probe hidden_states shape {hidden.shape} is invalid")
     if not np.all(np.isfinite(hidden)):
         raise ProbeError("probe hidden_states contains non-finite values")
-    if hidden.ndim == 3:
-        return hidden[-1, 0, :]
-    return hidden[-1, :]
+    return hidden[-1, 0, :]
 
 
 class VLLMProbeClient:
@@ -150,7 +197,7 @@ class VLLMProbeClient:
             _resolve_str("hidden_dir", hidden_dir, "CRISIS_HIDDEN_DIR", DEFAULT_HIDDEN_DIR)
         )
         if timeout_s is None:
-            self.timeout_s = _env_float("CRISIS_PROBE_TIMEOUT_S", DEFAULT_TIMEOUT_S, positive=True)
+            self.timeout_s = probe_timeout_s()
         else:
             self.timeout_s = _validate_timeout(timeout_s)
         if tokenizer_name is None:
@@ -163,6 +210,7 @@ class VLLMProbeClient:
 
         self.artifact = ProbeArtifact.load(self.probe_path)
         check_artifact_metadata(self.artifact.meta, DEFAULT_MODEL, DEFAULT_ADAPTER)
+        _validate_artifact_layer(self.artifact)
 
     def _get_tokenizer(self):
         if self.tokenizer is not None:
@@ -177,7 +225,7 @@ class VLLMProbeClient:
         return self.tokenizer
 
     def _sweep_hidden(self):
-        ttl = _env_float("CRISIS_HIDDEN_TTL_S", DEFAULT_HIDDEN_TTL_S, nonnegative=True)
+        ttl = hidden_ttl_s(self.timeout_s)
         try:
             sweep_hidden_states(str(self.hidden_dir), max_age_s=ttl)
         except Exception as e:  # noqa: BLE001 - best-effort cleanup

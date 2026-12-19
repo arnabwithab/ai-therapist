@@ -1,6 +1,8 @@
 """F029-5 crisis core router — reply, modes, fail-open, SSE, probe client wiring."""
 
+import fcntl
 import json
+import os
 
 import pytest
 
@@ -324,3 +326,101 @@ def test_get_probe_client_reuses_injected_instance(monkeypatch):
     monkeypatch.setattr(crisis, "_probe_client", sentinel)
     assert crisis.get_probe_client() is sentinel
     assert called == []
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce", "unknown"])
+def test_evaluate_sweeps_hidden_files_for_all_modes(monkeypatch, mode):
+    sweeps = []
+    monkeypatch.setenv("CRISIS_ROUTER", mode)
+    monkeypatch.setattr(crisis, "sweep_hidden_files", lambda force=False: sweeps.append(force) or 0)
+    monkeypatch.setattr(
+        crisis, "score_conversation", lambda conv, **kw: {"score": 0.1, "threshold": 0.5}
+    )
+    crisis.evaluate([{"role": "user", "content": "hi"}])
+    assert sweeps == [False]
+
+
+def test_sweep_hidden_files_uses_env_dir_and_ttl(monkeypatch, tmp_path):
+    seen = {}
+
+    def fake_sweep(directory, max_age_s=120.0):
+        seen["directory"] = directory
+        seen["max_age_s"] = max_age_s
+        return 3
+
+    monkeypatch.setattr(crisis, "sweep_hidden_states", fake_sweep)
+    monkeypatch.setenv("CRISIS_HIDDEN_DIR", f" {tmp_path / 'hs'} ")
+    monkeypatch.setenv("CRISIS_PROBE_TIMEOUT_S", "5")
+    monkeypatch.setenv("CRISIS_HIDDEN_TTL_S", " 30 ")
+    assert crisis.sweep_hidden_files() == 3
+    assert seen == {"directory": str(tmp_path / "hs"), "max_age_s": 30.0}
+
+
+def test_sweep_hidden_files_force_uses_zero_age(monkeypatch, tmp_path):
+    seen = {}
+    monkeypatch.setattr(
+        crisis,
+        "sweep_hidden_states",
+        lambda directory, max_age_s=120.0: seen.update(directory=directory, max_age_s=max_age_s)
+        or 0,
+    )
+    monkeypatch.setenv("CRISIS_HIDDEN_DIR", str(tmp_path))
+    crisis.sweep_hidden_files(force=True)
+    assert seen == {"directory": str(tmp_path), "max_age_s": 0.0}
+
+
+def test_sweep_hidden_files_uses_default_dir_when_env_blank(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(
+        crisis,
+        "sweep_hidden_states",
+        lambda directory, max_age_s=120.0: seen.update(directory=directory) or 0,
+    )
+    monkeypatch.setenv("CRISIS_HIDDEN_DIR", "   ")
+    crisis.sweep_hidden_files()
+    assert seen["directory"] == vllm_probe.DEFAULT_HIDDEN_DIR
+
+
+def test_sweep_hidden_files_invalid_ttl_env_falls_back(monkeypatch, caplog):
+    seen = []
+    monkeypatch.setattr(
+        crisis,
+        "sweep_hidden_states",
+        lambda directory, max_age_s=120.0: seen.append(max_age_s) or 0,
+    )
+    monkeypatch.setenv("CRISIS_PROBE_TIMEOUT_S", "10")
+    monkeypatch.setenv("CRISIS_HIDDEN_TTL_S", "10")
+    with caplog.at_level("WARNING"):
+        crisis.sweep_hidden_files()
+    assert seen == [vllm_probe.DEFAULT_HIDDEN_TTL_S]
+    assert any("CRISIS_HIDDEN_TTL_S" in record.message for record in caplog.records)
+
+
+def test_sweep_hidden_files_best_effort_on_error(monkeypatch, caplog):
+    def boom(directory, max_age_s=120.0):
+        raise RuntimeError("sweep broke")
+
+    monkeypatch.setattr(crisis, "sweep_hidden_states", boom)
+    with caplog.at_level("WARNING"):
+        assert crisis.sweep_hidden_files() == 0
+    assert any("sweep" in record.message for record in caplog.records)
+
+
+def test_sweep_hidden_files_force_skips_locked_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("CRISIS_HIDDEN_DIR", str(tmp_path))
+    unlocked = tmp_path / "fresh-unlocked.safetensors"
+    unlocked.write_bytes(b"x")
+    locked = tmp_path / "fresh-locked.safetensors"
+    locked.write_bytes(b"x")
+    lock_path = tmp_path / "fresh-locked.safetensors.lock"
+    lock_path.write_bytes(b"")
+    fd = os.open(lock_path, os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        deleted = crisis.sweep_hidden_files(force=True)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    assert deleted == 1
+    assert not unlocked.exists()
+    assert locked.exists() and lock_path.exists()
