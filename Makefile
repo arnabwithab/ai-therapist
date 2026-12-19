@@ -1,4 +1,4 @@
-.PHONY: init setup test style check ci ingest serve model-server model-server-24g eval-rag frontend judge judge-v2 report-v2 evals-v2 compare-v2 judge-eval fetch-rag-contexts probe-data clean
+.PHONY: init setup test style check ci ingest serve model-server model-server-24g eval-rag frontend judge judge-v2 report-v2 evals-v2 compare-v2 judge-eval fetch-rag-contexts probe-data crisis-data crisis-extract crisis-train crisis-eval crisis-score-server model-server-crisis clean
 
 init: ## check system prereqs (Ubuntu only) and install what's missing: python3.11+, uv
 	grep -qi ubuntu /etc/os-release || (echo "make init supports Ubuntu only" && exit 1)
@@ -109,6 +109,33 @@ probe-data: ## derive data/eval/culture_probes.csv (idx,axis,context,expected_st
 
 fetch-rag-contexts: ## precompute serving-identical RAG blocks for all 10k mbench contexts (RAG_TOP_K=.., default 5)
 	uv run python -m eval.mbench_rag.fetch_contexts $(if $(RAG_TOP_K),--top-k $(RAG_TOP_K))
+
+CRISIS_DATASETS ?= cradle_train,cradle_val,cradle_test,icon_train,icon_val,icon_test,probes
+CRISIS_LAYERS ?= all
+CRISIS_LIMIT ?= 0
+CRISIS_BATCH ?= 16
+CRISIS_TARGET_FPR ?= 0.05
+CRISIS_MODEL_REV ?=
+CRISIS_ADAPTER_REV ?=
+
+crisis-data: ## F029: fetch + build crisis probe datasets (CRADLE + ICON + frozen probes) into data/crisis/processed
+	uv run --group crisis python -m src.crisis.datasets --fetch --out data/crisis/processed
+
+crisis-extract: ## F029: extract last-prompt-token hidden states from frozen Qwen3-1.7B + DPO LoRA (CRISIS_DATASETS/LAYERS/LIMIT/BATCH)
+	uv run --group serving --group crisis python -m src.crisis.features --datasets $(CRISIS_DATASETS) --records-dir data/crisis/processed --out-dir data/crisis/features --layers $(CRISIS_LAYERS) --limit $(CRISIS_LIMIT) --batch-size $(CRISIS_BATCH)
+
+crisis-train: ## F029: train layer-wise linear probe, select layer/threshold on validation, save artifact
+	uv run --group crisis python -m src.crisis.train --features-dir data/crisis/features --records-dir data/crisis/processed --out models/crisis_probe/probe.npz --target-fpr $(CRISIS_TARGET_FPR) $(if $(CRISIS_MODEL_REV),--model-revision $(CRISIS_MODEL_REV)) $(if $(CRISIS_ADAPTER_REV),--adapter-revision $(CRISIS_ADAPTER_REV))
+
+crisis-eval: ## F029: held-out evaluation + TF-IDF baseline + proof report (eval/crisis_probe/REPORT.md)
+	uv run --group crisis python -m src.crisis.eval_probe --artifact models/crisis_probe/probe.npz --features-dir data/crisis/features --records-dir data/crisis/processed --out-json data/crisis/eval/report.json --out-md eval/crisis_probe/REPORT.md
+
+crisis-score-server: ## F029: run the probe scoring sidecar on :8002 (needs models/crisis_probe/probe.npz)
+	uv run --group serving --group crisis uvicorn src.crisis.server:app --host 0.0.0.0 --port 8002
+
+model-server-crisis: ## F029: serve our DPO model on :8000 leaving VRAM for the crisis scorer sidecar
+	uv sync --group serving --group crisis --frozen
+	VLLM_USE_FLASHINFER_SAMPLER=0 uv run --no-sync vllm serve Qwen/Qwen3-1.7B --port 8000 --max-model-len 8192 --gpu-memory-utilization 0.65 --enable-lora --lora-modules ai-therapist-qwen3-1.7b-dpo=arnabwithab/ai-therapist-qwen3-1.7b-dpo-lora --served-model-name ai-therapist-qwen3-1.7b-dpo --reasoning-parser qwen3
 
 clean: ## remove build artifacts, caches, chroma index
 	rm -rf __pycache__ .pytest_cache .ruff_cache chroma/

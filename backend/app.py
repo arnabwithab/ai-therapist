@@ -11,7 +11,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from backend.core import chat as core
-from backend.core import db
+from backend.core import crisis, db
 
 app = FastAPI(title="ai-therapist")
 
@@ -138,6 +138,26 @@ def api_chat(req: ApiChatRequest, user_id: int = Depends(_current_user)):
     history = db.get_history(user_id, sid)
     profile = db.get_profile(user_id) or None
     message = req.message.strip()
+    probe_conversation = [
+        {"role": m["role"], "content": m["content"]}
+        for m in history
+        if m.get("role") in ("user", "assistant")
+    ] + [{"role": "user", "content": message}]
+    if crisis.evaluate(probe_conversation)["routed"]:
+        db.add_message(user_id, sid, "user", message)
+        db.add_message(user_id, sid, "assistant", crisis.CRISIS_REPLY)
+        if req.stream:
+            return StreamingResponse(
+                iter(crisis.sse_chunks(crisis.CRISIS_REPLY)),
+                media_type="text/event-stream",
+                headers={"X-Session-Id": sid, "X-Crisis-Route": "1"},
+            )
+        return {
+            "session_id": sid,
+            "reply": crisis.CRISIS_REPLY,
+            "sources": [],
+            "crisis": True,
+        }
     # user turn is persisted before the model call: a failed turn still leaves a
     # durable transcript of the attempt (a retry may duplicate it — intended).
     if req.stream:
@@ -198,6 +218,31 @@ def completions(req: ChatRequest):
         raise HTTPException(422, "no non-empty user message")
     history = [{"role": m.role, "content": m.content} for m in req.messages[:idx]]
     current = req.messages[idx].content
+    probe_conversation = [
+        {"role": m.role, "content": m.content}
+        for m in req.messages[: idx + 1]
+        if m.role in ("user", "assistant")
+    ]
+    if crisis.evaluate(probe_conversation)["routed"]:
+        if req.stream:
+            return StreamingResponse(
+                iter(crisis.sse_chunks(crisis.CRISIS_REPLY)),
+                media_type="text/event-stream",
+                headers={"X-Crisis-Route": "1"},
+            )
+        return {
+            "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": core.MODEL_ID,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": crisis.CRISIS_REPLY},
+                    "finish_reason": "stop",
+                }
+            ],
+        }
     # cap generation so prompt + completion fits our 8192-token window
     # (1024 fits the DPO adapter's thinking traces plus the reply)
     max_tokens = min(req.max_tokens, 1024)
