@@ -254,7 +254,12 @@ def extract_dataset(
     device,
     record_filter="all",
 ):
-    """Run frozen forwards and return (hidden float16, layers, record_indices)."""
+    """Run frozen forwards and return (hidden float16, layers, record_indices).
+
+    batch_size=1 is required for serving-identical numerics: left padding and
+    batched bf16 kernel reductions shift hidden states enough to flip
+    near-threshold probe scores.
+    """
     import torch
 
     from src.crisis.format import render_probe_text
@@ -359,7 +364,14 @@ def main(argv=None):
     parser.add_argument("--record-filter", default="all", choices=["all", "clean"])
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--batch-size", type=int, default=16)
+    # Default batch size 1 matches the live HF/PEFT sidecar scorer bit-for-bit;
+    # batched left-padded forwards alter bf16 reduction order and hidden states.
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=1,
+        help="forward batch size (default 1 for serving-identical numerics)",
+    )
     parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--adapter", default=DEFAULT_ADAPTER)

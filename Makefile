@@ -113,7 +113,7 @@ fetch-rag-contexts: ## precompute serving-identical RAG blocks for all 10k mbenc
 CRISIS_DATASETS ?= cradle_train,cradle_val,cradle_test,icon_train,icon_val,icon_test,probes
 CRISIS_LAYERS ?= all
 CRISIS_LIMIT ?= 0
-CRISIS_BATCH ?= 16
+CRISIS_BATCH ?= 1
 CRISIS_RECORD_FILTER ?= all
 CRISIS_TARGET_FPR ?= 0.01
 CRISIS_MODEL_REV ?=

@@ -990,6 +990,9 @@ def test_main_end_to_end_report_json_markdown_and_baseline_clean_mask(tmp_path):
         "No human-authored held-out set",
         "Multi-label slice overlaps",
         "CRADLE slices are multi-label and overlap",
+        "single-sequence (batch size 1, unbatched) bf16 forward",
+        "live scorer parity was verified on probe examples",
+        "threshold is calibrated on validation only",
     ):
         assert needle in markdown, needle
 

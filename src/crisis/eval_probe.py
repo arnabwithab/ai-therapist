@@ -849,6 +849,15 @@ def render_markdown(report):
         "Hidden states are extracted in bf16 from the frozen base + PEFT LoRA sidecar, "
         "separate from the RAG/profile/OARS serving prompt."
     )
+    add(
+        "- Serving-identical extraction: hidden-state features were extracted with a "
+        "single-sequence (batch size 1, unbatched) bf16 forward to match the live "
+        "HF/PEFT sidecar scorer bit-for-bit; batched/padded forwards change bf16 "
+        "kernel reductions and can flip near-threshold probe scores. The probe "
+        "threshold is calibrated on validation only; live scorer parity was verified "
+        "on probe examples, with live scores matching offline feature scores when "
+        "extraction runs at batch size 1."
+    )
     add(f"- Canonical probe system prompt: _{PROBE_SYSTEM_PROMPT}_")
     cradle_count = counts.get("cradle_test", {}).get("records", cradle.get("n_records"))
     icon_count = counts.get("icon_test", {}).get("records", icon.get("n"))

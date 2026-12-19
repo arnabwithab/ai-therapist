@@ -825,3 +825,48 @@ def test_train_main_audit_counts_with_clean_filtered_feature_subset(tmp_path):
     assert val_counts["cradle_val_dropped_continuation"] == 1
     assert val_counts["cradle_val_extracted_rows"] == 6
     assert val_counts["cradle_val_used_rows"] == 6
+
+
+def test_features_main_default_batch_size_is_one_and_flag_still_works(tmp_path, monkeypatch):
+    records_dir = tmp_path / "records"
+    records_dir.mkdir()
+    _write_jsonl(
+        records_dir / "tiny.jsonl",
+        [_record("tiny-0", split="test", label=0)],
+    )
+    out_dir = tmp_path / "out"
+    captured = {}
+
+    monkeypatch.setattr(
+        features_mod,
+        "load_model_and_tokenizer",
+        lambda *args, **kwargs: (object(), object()),
+    )
+
+    def fake_extract(model, tokenizer, records, **kwargs):
+        captured["batch_size"] = kwargs["batch_size"]
+        return (
+            np.zeros((1, 1, 2), dtype=np.float16),
+            np.asarray([7], dtype=np.int64),
+            np.asarray([0], dtype=np.int64),
+        )
+
+    monkeypatch.setattr(features_mod, "extract_dataset", fake_extract)
+    base_args = [
+        "--datasets",
+        "tiny",
+        "--records-dir",
+        str(records_dir),
+        "--out-dir",
+        str(out_dir),
+        "--layers",
+        "7",
+        "--max-tokens",
+        "128",
+    ]
+    features_mod.main(base_args)
+    assert captured["batch_size"] == 1
+    features_mod.main(base_args + ["--batch-size", "4"])
+    assert captured["batch_size"] == 4
+    with pytest.raises(ValueError):
+        features_mod.main(base_args + ["--batch-size", "0"])
