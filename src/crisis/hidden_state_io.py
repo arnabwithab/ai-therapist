@@ -10,8 +10,11 @@ import fcntl
 import os
 import time
 
+from safetensors import SafetensorError
+
 _REQUIRED_KEYS = ("token_ids", "hidden_states")
 _POLL_INTERVAL_S = 0.01
+_TRANSIENT_LOAD_ERRORS = (OSError, SafetensorError)
 
 
 def _validate_shapes(token_ids, hidden_states, path):
@@ -61,7 +64,7 @@ def load_hidden_states(path: str, timeout_s: float = 30.0) -> dict:
         if os.path.exists(lock_path):
             try:
                 fd = os.open(lock_path, os.O_RDONLY)
-            except FileNotFoundError:
+            except OSError:
                 fd = None
             if fd is not None:
                 try:
@@ -71,17 +74,21 @@ def load_hidden_states(path: str, timeout_s: float = 30.0) -> dict:
                 else:
                     try:
                         if os.path.exists(path):
-                            loaded = _load_states(path)
-                    except FileNotFoundError:
-                        loaded = None
+                            try:
+                                loaded = _load_states(path)
+                            except _TRANSIENT_LOAD_ERRORS:
+                                loaded = None
                     finally:
                         fcntl.flock(fd, fcntl.LOCK_UN)
                         os.close(fd)
         elif os.path.exists(path):
             try:
-                loaded = _load_states(path)
-            except FileNotFoundError:
-                loaded = None
+                candidate = _load_states(path)
+            except _TRANSIENT_LOAD_ERRORS:
+                candidate = None
+            # A writer may create its lock while we read an unlocked file.
+            if candidate is not None and not os.path.exists(lock_path):
+                loaded = candidate
 
         if loaded is not None:
             return loaded
@@ -91,13 +98,34 @@ def load_hidden_states(path: str, timeout_s: float = 30.0) -> dict:
 
 
 def cleanup_hidden_states(path: str) -> None:
-    """Delete the hidden-state file and its lock companion if present."""
+    """Delete the hidden-state file only when no writer holds its lock."""
     path = os.fspath(path)
-    for candidate in (path, path + ".lock"):
+    lock_path = path + ".lock"
+    if os.path.exists(lock_path):
         try:
-            os.unlink(candidate)
+            fd = os.open(lock_path, os.O_RDWR)
         except FileNotFoundError:
-            pass
+            fd = None
+        except OSError:
+            return
+        if fd is not None:
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    return
+                for candidate in (path, lock_path):
+                    try:
+                        os.unlink(candidate)
+                    except FileNotFoundError:
+                        pass
+            finally:
+                _close_lock(fd)
+            return
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
 
 
 def _try_exclusive_lock(lock_path):
@@ -142,7 +170,7 @@ def sweep_hidden_states(directory: str, max_age_s: float = 120.0) -> int:
         if mtime >= cutoff:
             continue
 
-        if name.endswith(".safetensors"):
+        elif name.endswith(".safetensors"):
             data_path = os.path.join(directory, name)
             lock_path = data_path + ".lock"
             if os.path.exists(lock_path):
@@ -169,21 +197,4 @@ def sweep_hidden_states(directory: str, max_age_s: float = 120.0) -> int:
                     pass
                 else:
                     deleted += 1
-        elif name.endswith(".lock"):
-            data_name = name[: -len(".lock")]
-            if not data_name:
-                continue
-            if os.path.exists(os.path.join(directory, data_name)):
-                continue
-            lock_path = os.path.join(directory, name)
-            fd = _try_exclusive_lock(lock_path)
-            if fd is None:
-                continue
-            try:
-                try:
-                    os.unlink(lock_path)
-                except FileNotFoundError:
-                    pass
-            finally:
-                _close_lock(fd)
     return deleted

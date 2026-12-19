@@ -83,14 +83,16 @@ def _write_jsonl(path, records):
     path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
 
 
-def test_parse_layers_spec_and_sampling_and_batching_helpers():
-    assert parse_layers_spec("all") is None
-    assert parse_layers_spec("8,12,16") == [8, 12, 16]
-    assert parse_layers_spec("8, 12, 8") == [8, 12]
+def test_parse_layers_spec_requires_single_explicit_layer_and_sampling_helpers():
+    assert parse_layers_spec("18") == [18]
+    assert parse_layers_spec(" 18 ") == [18]
+    for spec in ("all", "ALL", "8,12,16", "8, 12, 8", " , ", None):
+        with pytest.raises(ValueError, match="eagle_aux_hidden_state_layer_ids"):
+            parse_layers_spec(spec)
     with pytest.raises(ValueError):
-        parse_layers_spec("8,-1")
+        parse_layers_spec("-1")
     with pytest.raises(ValueError):
-        parse_layers_spec(" , ")
+        parse_layers_spec("bogus")
 
     assert sample_indices(10, 0, 42) == list(range(10))
     assert sample_indices(10, 20, 42) == list(range(10))
@@ -121,7 +123,7 @@ def test_probe_request_payload_and_response_parsing_helpers():
 
     assert (
         parse_completion_response(
-            {"kv_transfer_params": {"hidden_states_path": "/returned.safetensors"}},
+            {"kv_transfer_params": {"hidden_states_path": " /returned.safetensors "}},
             "/fallback.safetensors",
         )
         == "/returned.safetensors"
@@ -129,6 +131,13 @@ def test_probe_request_payload_and_response_parsing_helpers():
     assert parse_completion_response({"kv_transfer_params": {}}, "/fallback") == "/fallback"
     assert parse_completion_response({}, "/fallback") == "/fallback"
     assert parse_completion_response({"kv_transfer_params": None}, "/fallback") == "/fallback"
+    for bad_path in ("", "   ", None, 123, ["/x.safetensors"], {"path": "/x"}):
+        assert (
+            parse_completion_response(
+                {"kv_transfer_params": {"hidden_states_path": bad_path}}, "/fallback"
+            )
+            == "/fallback"
+        )
 
 
 def test_validate_extracted_checks_tokens_and_shapes_and_returns_last_token():
@@ -1086,3 +1095,122 @@ def test_features_main_writes_metadata_and_passes_vllm_args(tmp_path, monkeypatc
     assert meta["extraction_backend"] == "vllm_extract_hidden_states"
     assert meta["served_model"] == "served-model"
     assert meta["layers"] == [18]
+
+
+def test_features_main_rejects_invalid_layers_and_timeout(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        features_mod,
+        "load_tokenizer",
+        lambda *args, **kwargs: pytest.fail("tokenizer should not load on invalid args"),
+    )
+    base_args = [
+        "--datasets",
+        "tiny",
+        "--records-dir",
+        str(tmp_path / "records"),
+        "--out-dir",
+        str(tmp_path / "out"),
+        "--hidden-dir",
+        str(tmp_path / "hidden"),
+    ]
+    for spec in ("all", "8,12", "8,12,16"):
+        with pytest.raises(ValueError, match="eagle_aux_hidden_state_layer_ids"):
+            features_mod.main(base_args + ["--layers", spec])
+    for timeout in ("nan", "inf", "-inf", "0", "-1"):
+        with pytest.raises(ValueError, match="positive finite"):
+            features_mod.main(base_args + [f"--timeout-s={timeout}"])
+    assert features_mod.validate_timeout_s("5") == 5.0
+
+
+def test_extract_dataset_rejects_missing_or_multi_layer_spec_before_http(tmp_path):
+    class NoClient:
+        def post(self, *args, **kwargs):
+            raise AssertionError("HTTP must not be called")
+
+    tokenizer = _FakeTokenizer({"one": [11]})
+    records = [_record("r1", content="one")]
+    for layers_spec in (None, [], [18, 19]):
+        with pytest.raises(ValueError, match="eagle_aux_hidden_state_layer_ids"):
+            features_mod.extract_dataset(
+                NoClient(),
+                tokenizer,
+                records,
+                dataset_name="tiny",
+                layers_spec=layers_spec,
+                limit=0,
+                seed=42,
+                record_filter="all",
+                max_tokens=64,
+                model="served-model",
+                hidden_dir=str(tmp_path / "hidden"),
+                vllm_url="http://vllm.local",
+                timeout_s=2.0,
+            )
+
+
+def test_features_main_sweeps_hidden_dir_after_success_only(tmp_path, monkeypatch):
+    records_dir = tmp_path / "records"
+    records_dir.mkdir()
+    _write_jsonl(records_dir / "tiny.jsonl", [_record("tiny-0", split="test")])
+    out_dir = tmp_path / "out"
+    hidden_dir = tmp_path / "hidden"
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(features_mod.httpx, "Client", FakeClient)
+    monkeypatch.setattr(features_mod, "load_tokenizer", lambda *args, **kwargs: object())
+
+    def fake_extract(client, tokenizer, records, **kwargs):
+        return (
+            np.zeros((1, 1, 2), dtype=np.float16),
+            np.asarray([18], dtype=np.int64),
+            np.asarray([0], dtype=np.int64),
+        )
+
+    monkeypatch.setattr(features_mod, "extract_dataset", fake_extract)
+    sweep_calls = []
+
+    def fake_sweep(directory, max_age_s=120.0):
+        sweep_calls.append((directory, max_age_s))
+        return 0
+
+    monkeypatch.setattr(features_mod, "sweep_hidden_states", fake_sweep)
+    argv = [
+        "--datasets",
+        "tiny",
+        "--records-dir",
+        str(records_dir),
+        "--out-dir",
+        str(out_dir),
+        "--hidden-dir",
+        str(hidden_dir),
+        "--layers",
+        "18",
+    ]
+    features_mod.main(argv)
+    assert sweep_calls == [(str(hidden_dir), 0.0)]
+
+    def raising_sweep(directory, max_age_s=120.0):
+        raise OSError("sweep failed")
+
+    monkeypatch.setattr(features_mod, "sweep_hidden_states", raising_sweep)
+    features_mod.main(argv)
+
+    sweep_calls.clear()
+    monkeypatch.setattr(features_mod, "sweep_hidden_states", fake_sweep)
+
+    def fail_extract(client, tokenizer, records, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(features_mod, "extract_dataset", fail_extract)
+    with pytest.raises(RuntimeError):
+        features_mod.main(argv)
+    assert sweep_calls == []

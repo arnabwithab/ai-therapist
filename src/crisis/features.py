@@ -1,12 +1,14 @@
 """F029 hidden-state feature extraction via the vLLM server.
 
-Requests use vLLM 0.23.0 `extract_hidden_states` speculative decoding and the
+Requests use vLLM 0.24.0 `extract_hidden_states` speculative decoding and the
 ExampleHiddenStatesConnector, which writes hidden states to
 `<hidden_path>.safetensors` guarded by `<hidden_path>.lock`.
 """
 
 import argparse
 import json
+import logging
+import math
 import os
 import random
 import time
@@ -16,7 +18,11 @@ from pathlib import Path
 import httpx
 import numpy as np
 
-from src.crisis.hidden_state_io import cleanup_hidden_states, load_hidden_states
+from src.crisis.hidden_state_io import (
+    cleanup_hidden_states,
+    load_hidden_states,
+    sweep_hidden_states,
+)
 
 DEFAULT_DATASETS = (
     "cradle_train",
@@ -36,6 +42,37 @@ DEFAULT_VLLM_URL = "http://127.0.0.1:8000"
 DEFAULT_HIDDEN_DIR = "/dev/shm/crisis_hs"
 DEFAULT_TIMEOUT_S = 60.0
 EXTRACTION_BACKEND = "vllm_extract_hidden_states"
+_SINGLE_LAYER_ERROR = (
+    "vLLM hidden-state extraction requires exactly one explicit layer; "
+    "the server eagle_aux_hidden_state_layer_ids must match the requested layer"
+)
+
+log = logging.getLogger(__name__)
+
+
+def validate_timeout_s(timeout_s):
+    """Return a positive finite timeout in seconds or raise ValueError."""
+    try:
+        value = float(timeout_s)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("timeout-s must be a positive finite number") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("timeout-s must be a positive finite number")
+    return value
+
+
+def _require_single_layer(layers_spec):
+    if layers_spec is None:
+        raise ValueError(_SINGLE_LAYER_ERROR)
+    layers = list(layers_spec)
+    if len(layers) != 1:
+        raise ValueError(_SINGLE_LAYER_ERROR)
+    layer = layers[0]
+    if isinstance(layer, bool) or not isinstance(layer, (int, np.integer)):
+        raise ValueError(_SINGLE_LAYER_ERROR)  # noqa: TRY004
+    if int(layer) < 0:
+        raise ValueError(f"layer index must be non-negative: {int(layer)}")
+    return [int(layer)]
 
 
 def read_jsonl(path):
@@ -50,26 +87,22 @@ def read_jsonl(path):
 
 
 def parse_layers_spec(spec):
-    """Return None for 'all', else the ordered unique list of layer indices."""
+    """Parse the single explicit extraction layer index (e.g. '18')."""
     if spec is None:
-        return None
+        raise ValueError(_SINGLE_LAYER_ERROR)
     text = str(spec).strip()
     if text.lower() == "all":
-        return None
+        raise ValueError(_SINGLE_LAYER_ERROR)
     parts = [part.strip() for part in text.split(",") if part.strip()]
-    if not parts:
-        raise ValueError("layers must be 'all' or a comma-separated list of indices")
-    layers = []
-    for part in parts:
-        try:
-            index = int(part)
-        except ValueError as exc:
-            raise ValueError(f"invalid layer index: {part!r}") from exc
-        if index < 0:
-            raise ValueError(f"layer index must be non-negative: {index}")
-        if index not in layers:
-            layers.append(index)
-    return layers
+    if len(parts) != 1:
+        raise ValueError(_SINGLE_LAYER_ERROR)
+    try:
+        index = int(parts[0])
+    except ValueError as exc:
+        raise ValueError(f"invalid layer index: {parts[0]!r}") from exc
+    if index < 0:
+        raise ValueError(f"layer index must be non-negative: {index}")
+    return [index]
 
 
 def sample_indices(n, limit, seed):
@@ -194,8 +227,8 @@ def parse_completion_response(resp, fallback_path):
         kv_params = resp.get("kv_transfer_params")
         if isinstance(kv_params, dict):
             returned = kv_params.get("hidden_states_path")
-            if returned:
-                return_path = returned
+            if isinstance(returned, str) and returned.strip():
+                return_path = returned.strip()
     return str(return_path)
 
 
@@ -264,6 +297,8 @@ def extract_dataset(
     """Extract last-prompt-token float16 features for all selected records."""
     from src.crisis.format import render_probe_text
 
+    layers = _require_single_layer(layers_spec)
+    timeout_s = validate_timeout_s(timeout_s)
     indices = select_record_indices(
         records,
         record_filter=record_filter,
@@ -300,26 +335,17 @@ def extract_dataset(
             returned_path = parse_completion_response(response.json(), str(hidden_path))
             loaded = load_hidden_states(returned_path, timeout_s=timeout_s)
             hidden_states = loaded["hidden_states"]
-            if layers_spec is None:
-                n_layers = (
-                    int(hidden_states.shape[1]) if getattr(hidden_states, "ndim", 0) == 3 else 1
-                )
-            else:
-                n_layers = len(layers_spec)
+            n_layers = len(layers)
             try:
                 features = validate_extracted(
                     loaded["token_ids"], hidden_states, input_ids, n_layers
                 )
             except ValueError as exc:
                 raise ValueError(
-                    f"[{dataset_name}] record {record_id!r} " f"(index {record_index}): {exc}"
+                    f"[{dataset_name}] record {record_id!r} (index {record_index}): {exc}"
                 ) from exc
             if hidden is None:
-                actual_layers = (
-                    list(range(n_layers))
-                    if layers_spec is None
-                    else [int(layer) for layer in layers_spec]
-                )
+                actual_layers = list(layers)
                 hidden = np.empty((len(indices), n_layers, features.shape[1]), dtype=np.float16)
             elif features.shape != (n_layers, hidden.shape[2]):
                 raise ValueError(
@@ -368,8 +394,7 @@ def main(argv=None):
         raise ValueError("limit must be non-negative")
     if args.max_tokens < 1:
         raise ValueError("max-tokens must be positive")
-    if args.timeout_s <= 0:
-        raise ValueError("timeout-s must be positive")
+    timeout_s = validate_timeout_s(args.timeout_s)
     layers_spec = parse_layers_spec(args.layers)
 
     records_dir = Path(args.records_dir)
@@ -390,7 +415,7 @@ def main(argv=None):
         "served_model": str(args.model),
     }
 
-    with httpx.Client(timeout=args.timeout_s) as client:
+    with httpx.Client(timeout=timeout_s) as client:
         for dataset_name in datasets:
             records_path = records_dir / f"{dataset_name}.jsonl"
             if not records_path.is_file():
@@ -409,11 +434,16 @@ def main(argv=None):
                 model=args.model,
                 hidden_dir=str(hidden_dir),
                 vllm_url=args.vllm_url,
-                timeout_s=float(args.timeout_s),
+                timeout_s=timeout_s,
             )
             metadata = {**feature_meta, "layers": [int(layer) for layer in layers]}
             out_path = out_dir / f"{dataset_name}.npz"
             save_features_npz(out_path, hidden, layers, record_indices, metadata=metadata)
+
+    try:
+        sweep_hidden_states(str(hidden_dir), max_age_s=0.0)
+    except Exception:
+        log.warning("hidden-state sweep failed after extraction", exc_info=True)
 
 
 if __name__ == "__main__":

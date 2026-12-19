@@ -51,7 +51,7 @@ def render_probe_text(tokenizer, conversation, max_tokens=1024):
             add_generation_prompt=True,
         )
     # Bound tokenizer input so pathologically long histories cannot cause
-    # unbounded CPU/memory work on the scoring sidecar.
+    # unbounded CPU/memory work on the probe request path.
     char_limit = max_tokens * 16
     if len(text) > char_limit:
         text = text[-char_limit:]

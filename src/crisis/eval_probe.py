@@ -852,7 +852,7 @@ def render_markdown(report):
     )
     add(
         "- Serving-identical extraction: hidden-state features are extracted from the same "
-        "frozen base + DPO LoRA serving path with vLLM 0.23.0 `extract_hidden_states` "
+        "frozen base + DPO LoRA serving path with vLLM 0.24.0 `extract_hidden_states` "
         "speculative decoding (`num_speculative_tokens=1`, "
         "`eagle_aux_hidden_state_layer_ids=[18]`) and the "
         "`ExampleHiddenStatesConnector`. The layer 18 probe was fixed from the initial "

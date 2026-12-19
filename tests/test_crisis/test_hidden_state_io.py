@@ -126,6 +126,31 @@ def test_load_hidden_states_times_out_when_lock_is_held_or_missing(tmp_path):
         load_hidden_states(str(tmp_path / "never.safetensors"), timeout_s=0.1)
 
 
+def test_load_hidden_states_retries_partial_file_until_writer_finishes(tmp_path):
+    path = tmp_path / "partial.safetensors"
+    lock_path = str(path) + ".lock"
+    path.write_bytes(b"partial")
+    written = threading.Event()
+
+    def writer():
+        time.sleep(0.05)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _write_states(path)
+        written.set()
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    loaded = load_hidden_states(str(path), timeout_s=2.0)
+    thread.join(timeout=1.0)
+    assert written.is_set()
+    assert not thread.is_alive()
+    assert loaded["token_ids"].tolist() == [1, 2, 3]
+    assert loaded["hidden_states"].shape == (3, 1, 4)
+
+
 def test_cleanup_hidden_states_removes_data_and_lock_and_is_idempotent(tmp_path):
     path = tmp_path / "cleanup.safetensors"
     lock = tmp_path / "cleanup.safetensors.lock"
@@ -135,6 +160,36 @@ def test_cleanup_hidden_states_removes_data_and_lock_and_is_idempotent(tmp_path)
     assert not path.exists()
     assert not lock.exists()
     cleanup_hidden_states(str(path))
+
+
+def test_cleanup_hidden_states_skips_files_with_active_writer_lock(tmp_path):
+    path = tmp_path / "active.safetensors"
+    lock = tmp_path / "active.safetensors.lock"
+    _write_states(path)
+    lock.write_text("")
+    locked = threading.Event()
+    release = threading.Event()
+
+    def holder():
+        fd = os.open(str(lock), os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        locked.set()
+        release.wait(timeout=2.0)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+    thread = threading.Thread(target=holder)
+    thread.start()
+    assert locked.wait(timeout=1.0)
+    try:
+        cleanup_hidden_states(str(path))
+        assert path.exists() and lock.exists()
+    finally:
+        release.set()
+        thread.join(timeout=1.0)
+    assert not thread.is_alive()
+    cleanup_hidden_states(str(path))
+    assert not path.exists() and not lock.exists()
 
 
 def test_sweep_hidden_states_removes_old_skips_locked_and_fresh(tmp_path):
@@ -172,10 +227,11 @@ def test_sweep_hidden_states_removes_old_skips_locked_and_fresh(tmp_path):
     assert deleted == 1
     assert not old.exists() and not old_lock.exists()
     assert fresh.exists()
-    assert not stale_lock.exists()
+    assert stale_lock.exists()
     assert locked.exists() and locked_lock.exists()
 
     deleted_after_unlock = sweep_hidden_states(str(tmp_path), max_age_s=120.0)
     assert deleted_after_unlock == 1
     assert not locked.exists() and not locked_lock.exists()
+    assert stale_lock.exists()
     assert sweep_hidden_states(str(tmp_path / "missing"), max_age_s=120.0) == 0

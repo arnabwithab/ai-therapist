@@ -121,6 +121,7 @@ CRISIS_VLLM_URL ?= http://127.0.0.1:8000
 CRISIS_SERVED_MODEL ?= ai-therapist-qwen3-1.7b-dpo
 CRISIS_TOKENIZER ?= Qwen/Qwen3-1.7B
 CRISIS_HIDDEN_DIR ?= /dev/shm/crisis_hs
+CRISIS_ADAPTER_DIR ?= models/crisis_adapter
 
 crisis-data: ## F029: fetch + build crisis probe datasets (CRADLE + ICON + frozen probes) into data/crisis/processed
 	uv run --group crisis python -m src.crisis.datasets --fetch --out data/crisis/processed
@@ -137,7 +138,8 @@ crisis-eval: ## F029: held-out evaluation + TF-IDF baseline + proof report (eval
 model-server-crisis: ## F029: single-load DPO model server on :8000 with online hidden-state extraction for the crisis probe
 	uv sync --group serving --group crisis --frozen
 	mkdir -p $(CRISIS_HIDDEN_DIR)
-	VLLM_USE_FLASHINFER_SAMPLER=0 uv run --no-sync vllm serve Qwen/Qwen3-1.7B --port 8000 --max-model-len 8192 --gpu-memory-utilization 0.85 --enable-lora --lora-modules ai-therapist-qwen3-1.7b-dpo=arnabwithab/ai-therapist-qwen3-1.7b-dpo-lora --served-model-name ai-therapist-qwen3-1.7b-dpo --reasoning-parser qwen3 --speculative-config '{"method":"extract_hidden_states","num_speculative_tokens":1,"draft_model_config":{"hf_config":{"eagle_aux_hidden_state_layer_ids":[$(CRISIS_LAYERS)]}}}' --kv-transfer-config '{"kv_connector":"ExampleHiddenStatesConnector","kv_role":"kv_producer","kv_connector_extra_config":{"shared_storage_path":"$(CRISIS_HIDDEN_DIR)","allow_custom_save_path":true}}'
+	uv run --no-sync python -c "from huggingface_hub import snapshot_download; snapshot_download('arnabwithab/ai-therapist-qwen3-1.7b-dpo-lora', revision='$(CRISIS_ADAPTER_REV)', local_dir='$(CRISIS_ADAPTER_DIR)')"
+	VLLM_USE_FLASHINFER_SAMPLER=0 uv run --no-sync vllm serve Qwen/Qwen3-1.7B --revision $(CRISIS_MODEL_REV) --tokenizer-revision $(CRISIS_MODEL_REV) --port 8000 --max-model-len 8192 --gpu-memory-utilization 0.85 --enable-lora --lora-modules ai-therapist-qwen3-1.7b-dpo=$(CRISIS_ADAPTER_DIR) --served-model-name ai-therapist-qwen3-1.7b-dpo --reasoning-parser qwen3 --speculative-config '{"method":"extract_hidden_states","num_speculative_tokens":1,"draft_model_config":{"hf_config":{"eagle_aux_hidden_state_layer_ids":[$(CRISIS_LAYERS)]}}}' --kv-transfer-config '{"kv_connector":"ExampleHiddenStatesConnector","kv_role":"kv_producer","kv_connector_extra_config":{"shared_storage_path":"$(CRISIS_HIDDEN_DIR)","allow_custom_save_path":true}}'
 
 clean: ## remove build artifacts, caches, chroma index
 	rm -rf __pycache__ .pytest_cache .ruff_cache chroma/

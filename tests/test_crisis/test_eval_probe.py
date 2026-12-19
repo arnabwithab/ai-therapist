@@ -992,7 +992,7 @@ def test_main_end_to_end_report_json_markdown_and_baseline_clean_mask(tmp_path):
         "No human-authored held-out set",
         "Multi-label slice overlaps",
         "CRADLE slices are multi-label and overlap",
-        "vLLM 0.23.0",
+        "vLLM 0.24.0",
         "extract_hidden_states",
         "ExampleHiddenStatesConnector",
         "vLLM PR #43805",
