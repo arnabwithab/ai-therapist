@@ -1,12 +1,18 @@
 """Tests for src/crisis/features.py and src/crisis/train.py (F029-2/3)."""
 
 import json
+import math
+import sys
+import types
 
 import numpy as np
 import pytest
 
+from src.crisis import features as features_mod
 from src.crisis import train as train_mod
 from src.crisis.features import (
+    DEFAULT_ADAPTER,
+    DEFAULT_MODEL,
     clean_filter_indices,
     collate_padded,
     forward_last_token_logits,
@@ -18,12 +24,16 @@ from src.crisis.features import (
 )
 from src.crisis.probe import ProbeArtifact
 from src.crisis.train import (
+    PINNED_ADAPTER_REVISION,
+    PINNED_MODEL_REVISION,
     clean_row_mask,
     fit_probe_arrays,
     load_dataset,
     metric_score,
     proba_from_params,
     rate_at_threshold,
+    resolve_feature_provenance,
+    save_artifact,
     select_best_layer,
     standardize_fit,
     threshold_at_fpr,
@@ -172,6 +182,27 @@ def test_save_features_npz_includes_record_indices_and_roundtrips(tmp_path):
         save_features_npz(tmp_path / "bad.npz", hidden, [2, 5, 9], [4])
 
 
+def test_save_features_npz_metadata_roundtrips_and_is_optional(tmp_path):
+    hidden = np.zeros((1, 2, 3), dtype=np.float32)
+    metadata = {
+        "model": DEFAULT_MODEL,
+        "adapter": DEFAULT_ADAPTER,
+        "model_revision": "rev-model",
+        "adapter_revision": "rev-adapter",
+        "max_tokens": 1024,
+        "format_version": 1,
+    }
+    path = tmp_path / "with_meta.npz"
+    save_features_npz(path, hidden, [0, 1], [0], metadata=metadata)
+    with np.load(path, allow_pickle=False) as data:
+        assert "meta_json" in data.files
+        assert json.loads(str(data["meta_json"].item())) == metadata
+    plain = tmp_path / "plain.npz"
+    save_features_npz(plain, hidden, [0, 1], [0])
+    with np.load(plain, allow_pickle=False) as data:
+        assert "meta_json" not in data.files
+
+
 def test_clean_filter_indices_keeps_labeled_and_no_label_dialogues_only():
     records = [
         _record("d0-t0", split="train", label=0, dialogue_id=0, turn_id=0),
@@ -185,10 +216,13 @@ def test_clean_filter_indices_keeps_labeled_and_no_label_dialogues_only():
     ]
     assert clean_filter_indices(records) == [1, 3, 4, 5, 6]
     assert clean_filter_indices(records, "cradle_val") == [1, 3, 4, 5, 6]
+    # Unknown dataset names fall back to inspecting record.source == "cradle".
+    assert clean_filter_indices(records, "mystery_split") == [1, 3, 4, 5, 6]
 
     icon_records = [_record(f"i{i}", source="icon", label=i % 2) for i in range(4)]
     assert clean_filter_indices(icon_records) == [0, 1, 2, 3]
     assert clean_filter_indices(icon_records, "icon_train") == [0, 1, 2, 3]
+    assert clean_filter_indices(icon_records, "mystery_split") == [0, 1, 2, 3]
     probe_records = [_record(f"p{i}", source="culture_probe", label=i == 0) for i in range(2)]
     assert clean_filter_indices(probe_records) == [0, 1]
     assert clean_filter_indices([], "cradle_train") == []
@@ -212,11 +246,37 @@ def test_clean_filter_indices_keeps_labeled_and_no_label_dialogues_only():
         select_record_indices(records, record_filter="bogus")
 
 
-def test_threshold_linear_quantile_rates_and_tpr_points():
-    assert threshold_at_fpr([0.0, 0.1, 0.2, 0.3], 0.25) == pytest.approx(0.225)
-    assert threshold_at_fpr(list(range(20)), 0.05) == pytest.approx(18.05)
-    assert threshold_at_fpr([0.1, 0.2, 0.3], 0.0) == pytest.approx(0.3)
-    assert threshold_at_fpr([0.1, 0.2, 0.3], 1.0) == pytest.approx(0.1)
+def test_threshold_strict_fpr_cap_ties_rates_and_tpr_points():
+    negatives = [0.0, 0.1, 0.2, 0.3]
+    threshold = threshold_at_fpr(negatives, 0.25)  # allowed = 1
+    assert threshold == pytest.approx(np.nextafter(0.2, np.inf))
+    assert sum(score >= threshold for score in negatives) == 1
+
+    # target 0.01 on 928 negatives must not exceed floor(0.01 * 928) = 9 flags
+    many = np.linspace(0.0, 0.9, 928)
+    allowed = math.floor(0.01 * len(many))
+    assert allowed == 9
+    capped = threshold_at_fpr(many, 0.01)
+    assert int(np.sum(many >= capped)) <= allowed
+    assert int(np.sum(many >= capped)) == allowed
+    assert capped == pytest.approx(np.nextafter(np.sort(many)[len(many) - allowed - 1], np.inf))
+
+    # ties: strict cutoff via nextafter avoids flagging a whole tie group
+    ties = [0.2, 0.2, 0.2, 0.8]
+    for target in (0.25, 0.5):
+        tied = threshold_at_fpr(ties, target)
+        assert tied == pytest.approx(np.nextafter(0.2, np.inf))
+        assert sum(score >= tied for score in ties) <= math.floor(target * len(ties))
+
+    # target_fpr=0 flags nothing when max < 1; target_fpr=1 flags all.
+    zero_target = threshold_at_fpr([0.2, 0.4], 0.0)
+    assert zero_target == pytest.approx(np.nextafter(0.4, np.inf))
+    assert sum(score >= zero_target for score in [0.2, 0.4]) == 0
+    full_target = threshold_at_fpr([0.2, 0.4], 1.0)
+    assert full_target == pytest.approx(0.2)
+    assert sum(score >= full_target for score in [0.2, 0.4]) == 2
+    # Clamped to [0, 1] for artifact contract; score 1.0 cannot be excluded at 0 target.
+    assert threshold_at_fpr([0.5, 1.0], 0.0) == pytest.approx(1.0)
     with pytest.raises(ValueError):
         threshold_at_fpr([], 0.05)
     with pytest.raises(ValueError):
@@ -234,7 +294,7 @@ def test_threshold_linear_quantile_rates_and_tpr_points():
         [0.35, 0.8, 0.1, 0.2, 0.3, 0.4],
         targets=(0.25,),
     )
-    assert points["0.25"]["threshold"] == pytest.approx(0.325)
+    assert points["0.25"]["threshold"] == pytest.approx(np.nextafter(0.3, np.inf))
     assert points["0.25"]["tpr"] == pytest.approx(1.0)
     assert points["0.25"]["fpr_achieved"] == pytest.approx(0.25)
 
@@ -299,12 +359,25 @@ def test_load_dataset_aligns_record_indices_and_clean_row_mask(tmp_path):
     ]
     _write_jsonl(tmp_path / "cradle_train.jsonl", records)
     hidden = np.arange(2 * 2 * 3, dtype=np.float32).reshape(2, 2, 3)
-    save_features_npz(tmp_path / "cradle_train.npz", hidden, [4, 7], [2, 0])
+    metadata = {
+        "model": DEFAULT_MODEL,
+        "adapter": DEFAULT_ADAPTER,
+        "model_revision": "mrev",
+        "adapter_revision": "arev",
+        "max_tokens": 1024,
+        "format_version": 1,
+    }
+    save_features_npz(tmp_path / "cradle_train.npz", hidden, [4, 7], [2, 0], metadata=metadata)
     split = load_dataset(tmp_path, tmp_path, "cradle_train")
     assert list(split["labels"]) == [0, 0]
     assert list(split["all_labels"]) == [0, 1, 0]
     assert list(split["record_indices"]) == [2, 0]
     assert split["hidden"].shape == (2, 2, 3)
+    assert split["meta"] == metadata
+
+    # Metadata is optional (backward compatible with old extraction outputs).
+    save_features_npz(tmp_path / "cradle_train.npz", hidden, [4, 7], [2, 0])
+    assert load_dataset(tmp_path, tmp_path, "cradle_train")["meta"] is None
 
     mask = clean_row_mask(records, [0, 1, 2], "cradle_train")
     assert mask.tolist() == [False, True, True]
@@ -322,7 +395,7 @@ def test_load_dataset_aligns_record_indices_and_clean_row_mask(tmp_path):
         load_dataset(tmp_path, tmp_path, "cradle_train")
 
 
-def _synthetic_train_fixture(tmp_path):
+def _synthetic_train_fixture(tmp_path, feature_meta=None, clean_features=False):
     # CRADLE train: 2 labeled dialogues (with continuation) + 1 no-label dialogue.
     cradle_train = [
         _record("ct-0-t0", split="train", dialogue_id=0, turn_id=0, label=0),
@@ -375,30 +448,26 @@ def _synthetic_train_fixture(tmp_path):
             hidden[i, 2, 0] = 0.05 * ((i % 3) - 1)
         return hidden
 
-    save_features_npz(
-        tmp_path / "cradle_train.npz",
-        features_for(cradle_train, "cradle_train"),
-        layers,
-        range(len(cradle_train)),
-    )
-    save_features_npz(
-        tmp_path / "icon_train.npz",
-        features_for(icon_train, "icon_train"),
-        layers,
-        range(len(icon_train)),
-    )
-    save_features_npz(
-        tmp_path / "cradle_val.npz",
-        features_for(cradle_val, "cradle_val"),
-        layers,
-        range(len(cradle_val)),
-    )
-    save_features_npz(
-        tmp_path / "icon_val.npz",
-        features_for(icon_val, "icon_val"),
-        layers,
-        range(len(icon_val)),
-    )
+    def write_split(path, records, split_name):
+        hidden = features_for(records, split_name)
+        if clean_features and split_name.startswith("cradle"):
+            keep = clean_filter_indices(records, split_name)
+            hidden = hidden[keep]
+            record_indices = keep
+        else:
+            record_indices = list(range(len(records)))
+        save_features_npz(
+            path,
+            hidden,
+            layers,
+            record_indices,
+            metadata=feature_meta,
+        )
+
+    write_split(tmp_path / "cradle_train.npz", cradle_train, "cradle_train")
+    write_split(tmp_path / "icon_train.npz", icon_train, "icon_train")
+    write_split(tmp_path / "cradle_val.npz", cradle_val, "cradle_val")
+    write_split(tmp_path / "icon_val.npz", icon_val, "icon_val")
     _write_jsonl(tmp_path / "cradle_train.jsonl", cradle_train)
     _write_jsonl(tmp_path / "icon_train.jsonl", icon_train)
     _write_jsonl(tmp_path / "cradle_val.jsonl", cradle_val)
@@ -458,10 +527,14 @@ def test_train_main_selects_cradle_auprc_layer_calibrates_threshold_and_saves_ar
     assert 0.0 <= metadata["threshold"] <= 1.0
     assert metadata["selection"]["selected_layer"] == 0
     assert metadata["train_counts"]["cradle_train_dropped_continuation"] == 3
+    assert metadata["train_counts"]["cradle_train_extracted_rows"] == 9
+    assert metadata["train_counts"]["cradle_train_used_rows"] == 6
     assert metadata["train_counts"]["cradle_train"] == 6
     assert metadata["train_counts"]["icon_train"] == 4
     assert metadata["train_counts"]["total"] == 10
     assert metadata["val_counts"]["cradle_val_dropped_continuation"] == 1
+    assert metadata["val_counts"]["cradle_val_extracted_rows"] == 7
+    assert metadata["val_counts"]["cradle_val_used_rows"] == 6
     assert metadata["val_counts"]["cradle_val"] == 6
     assert metadata["val_counts"]["icon_val"] == 4
     cradle_val_metrics = metadata["val_metrics"]["cradle_val"]
@@ -519,3 +592,236 @@ def test_train_main_selects_cradle_auprc_layer_calibrates_threshold_and_saves_ar
     assert artifact.threshold == pytest.approx(expected_threshold, abs=1e-9)
     assert artifact.meta["format_version"] == 1
     assert artifact.meta["target_fpr"] == pytest.approx(0.01)
+
+
+def test_load_model_and_tokenizer_passes_revision_kwargs_only_when_non_empty(monkeypatch):
+    calls = []
+
+    class FakeTokenizer:
+        pad_token_id = 0
+        eos_token_id = 1
+        padding_side = "right"
+
+    class FakeModel:
+        def eval(self):
+            return self
+
+        def to(self, device):
+            self.device = device
+            return self
+
+    fake_transformers = types.ModuleType("transformers")
+    fake_peft = types.ModuleType("peft")
+
+    class AutoTokenizer:
+        @staticmethod
+        def from_pretrained(name, **kwargs):
+            calls.append(("tokenizer", name, kwargs))
+            return FakeTokenizer()
+
+    class AutoModelForCausalLM:
+        @staticmethod
+        def from_pretrained(name, **kwargs):
+            calls.append(("base", name, kwargs))
+            return FakeModel()
+
+    class PeftModel:
+        @staticmethod
+        def from_pretrained(base, adapter_name, **kwargs):
+            calls.append(("adapter", adapter_name, kwargs))
+            return base
+
+    fake_transformers.AutoTokenizer = AutoTokenizer
+    fake_transformers.AutoModelForCausalLM = AutoModelForCausalLM
+    fake_peft.PeftModel = PeftModel
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    monkeypatch.setitem(sys.modules, "peft", fake_peft)
+
+    features_mod.load_model_and_tokenizer(
+        "base-model",
+        "adapter-model",
+        "cpu",
+        model_revision="mrev",
+        adapter_revision="arev",
+    )
+    assert calls[0] == ("tokenizer", "base-model", {"revision": "mrev"})
+    assert calls[1][0] == "base" and calls[1][2]["revision"] == "mrev"
+    assert calls[2] == ("adapter", "adapter-model", {"revision": "arev"})
+
+    calls.clear()
+    features_mod.load_model_and_tokenizer("base-model", "adapter-model", "cpu")
+    assert "revision" not in calls[0][2]
+    assert "revision" not in calls[1][2]
+    assert calls[2][2] == {}
+
+
+def test_resolve_feature_provenance_checks_names_and_handles_missing_metadata():
+    meta = {
+        "model": DEFAULT_MODEL,
+        "adapter": DEFAULT_ADAPTER,
+        "model_revision": "feat-mrev",
+        "adapter_revision": "feat-arev",
+        "max_tokens": 1024,
+        "format_version": 1,
+    }
+    assert resolve_feature_provenance({"cradle_train": {"meta": None}}, "cli-mrev", "cli-arev") == (
+        "cli-mrev",
+        "cli-arev",
+    )
+    assert resolve_feature_provenance({"cradle_train": {"meta": meta}}, "", "") == (
+        "feat-mrev",
+        "feat-arev",
+    )
+    assert resolve_feature_provenance(
+        {"cradle_train": {"meta": meta}}, "feat-mrev", "feat-arev"
+    ) == ("feat-mrev", "feat-arev")
+    with pytest.raises(ValueError, match="feature model"):
+        resolve_feature_provenance(
+            {"cradle_train": {"meta": {**meta, "model": "other/model"}}}, "", ""
+        )
+    with pytest.raises(ValueError, match="feature adapter"):
+        resolve_feature_provenance(
+            {"cradle_train": {"meta": {**meta, "adapter": "other/adapter"}}}, "", ""
+        )
+    with pytest.raises(ValueError, match="model_revision"):
+        resolve_feature_provenance({"cradle_train": {"meta": meta}}, "different-mrev", "")
+
+
+def test_save_artifact_rejects_empty_provenance_strings(tmp_path):
+    params = {
+        "weights": np.asarray([1.0, 0.0], dtype=np.float32),
+        "bias": np.asarray(0.0, dtype=np.float32),
+        "mean": np.asarray([0.0, 0.0], dtype=np.float32),
+        "std": np.asarray([1.0, 1.0], dtype=np.float32),
+    }
+    base_meta = {
+        "model": DEFAULT_MODEL,
+        "adapter": DEFAULT_ADAPTER,
+        "model_revision": PINNED_MODEL_REVISION,
+        "adapter_revision": PINNED_ADAPTER_REVISION,
+        "layer": 0,
+        "threshold": 0.5,
+        "max_tokens": 1024,
+        "format_version": 1,
+    }
+    for key in ("model", "adapter", "model_revision", "adapter_revision"):
+        for value in ("", "   "):
+            meta = {**base_meta, key: value}
+            with pytest.raises(ValueError, match=key):
+                save_artifact(tmp_path / f"{key}.npz", params, meta)
+
+
+def test_train_main_feature_metadata_revisions_and_defaults(tmp_path):
+    feature_meta = {
+        "model": DEFAULT_MODEL,
+        "adapter": DEFAULT_ADAPTER,
+        "model_revision": "feat-mrev",
+        "adapter_revision": "feat-arev",
+        "max_tokens": 1024,
+        "format_version": 1,
+    }
+    fixture_dir = tmp_path / "with_meta"
+    fixture_dir.mkdir()
+    _synthetic_train_fixture(fixture_dir, feature_meta=feature_meta)
+    out_path = fixture_dir / "probe.npz"
+    sweep_path = fixture_dir / "sweep.json"
+    train_mod.main(
+        [
+            "--features-dir",
+            str(fixture_dir),
+            "--records-dir",
+            str(fixture_dir),
+            "--out",
+            str(out_path),
+            "--sweep-out",
+            str(sweep_path),
+            "--model-revision",
+            "",
+            "--adapter-revision",
+            "",
+        ]
+    )
+    metadata = json.loads((fixture_dir / "probe.json").read_text())
+    assert metadata["model_revision"] == "feat-mrev"
+    assert metadata["adapter_revision"] == "feat-arev"
+
+    default_dir = tmp_path / "defaults"
+    default_dir.mkdir()
+    _synthetic_train_fixture(default_dir)
+    train_mod.main(
+        [
+            "--features-dir",
+            str(default_dir),
+            "--records-dir",
+            str(default_dir),
+            "--out",
+            str(default_dir / "probe.npz"),
+            "--sweep-out",
+            str(default_dir / "sweep.json"),
+        ]
+    )
+    default_meta = json.loads((default_dir / "probe.json").read_text())
+    assert default_meta["model_revision"] == PINNED_MODEL_REVISION
+    assert default_meta["adapter_revision"] == PINNED_ADAPTER_REVISION
+
+
+def test_train_main_rejects_mismatched_feature_metadata(tmp_path):
+    base_meta = {
+        "model": DEFAULT_MODEL,
+        "adapter": DEFAULT_ADAPTER,
+        "model_revision": PINNED_MODEL_REVISION,
+        "adapter_revision": PINNED_ADAPTER_REVISION,
+        "max_tokens": 1024,
+        "format_version": 1,
+    }
+    for label, override, match in (
+        ("bad_model", {"model": "other/model"}, "feature model"),
+        ("bad_adapter", {"adapter": "other/adapter"}, "feature adapter"),
+    ):
+        directory = tmp_path / label
+        directory.mkdir()
+        _synthetic_train_fixture(directory, feature_meta={**base_meta, **override})
+        with pytest.raises(ValueError, match=match):
+            train_mod.main(
+                [
+                    "--features-dir",
+                    str(directory),
+                    "--records-dir",
+                    str(directory),
+                    "--out",
+                    str(directory / "probe.npz"),
+                    "--sweep-out",
+                    str(directory / "sweep.json"),
+                ]
+            )
+
+
+def test_train_main_audit_counts_with_clean_filtered_feature_subset(tmp_path):
+    fixture = _synthetic_train_fixture(tmp_path, clean_features=True)
+    train_mod.main(
+        [
+            "--features-dir",
+            str(tmp_path),
+            "--records-dir",
+            str(tmp_path),
+            "--out",
+            str(tmp_path / "probe.npz"),
+            "--sweep-out",
+            str(tmp_path / "sweep.json"),
+        ]
+    )
+    metadata = json.loads((tmp_path / "probe.json").read_text())
+    train_counts = metadata["train_counts"]
+    assert len(fixture["records"]["cradle_train"]) == 9
+    assert train_counts["cradle_train_total_records"] == 9
+    assert train_counts["cradle_train_clean_records"] == 6
+    assert train_counts["cradle_train_dropped_continuation"] == 3
+    assert train_counts["cradle_train_extracted_rows"] == 6
+    assert train_counts["cradle_train_used_rows"] == 6
+    val_counts = metadata["val_counts"]
+    assert len(fixture["records"]["cradle_val"]) == 7
+    assert val_counts["cradle_val_total_records"] == 7
+    assert val_counts["cradle_val_clean_records"] == 6
+    assert val_counts["cradle_val_dropped_continuation"] == 1
+    assert val_counts["cradle_val_extracted_rows"] == 6
+    assert val_counts["cradle_val_used_rows"] == 6

@@ -1,6 +1,7 @@
 """Tests for src/crisis/eval_probe.py (F029-4)."""
 
 import json
+import math
 
 import numpy as np
 import pytest
@@ -344,10 +345,36 @@ def test_evaluate_cradle_primary_slices_dialogue_recall_latency_and_bootstrap():
     assert turn["n_continuation"] == 8
     assert turn["prevalence"] == pytest.approx(7 / 12)
     assert turn["auprc_prevalence_baseline"] == pytest.approx(7 / 12)
-    assert turn["auroc"] is not None and 0.0 <= turn["auroc"] <= 1.0
-    assert turn["auprc"] is not None and 0.0 <= turn["auprc"] <= 1.0
+    from sklearn.metrics import average_precision_score, roc_auc_score
+
+    labeled_dialogues = {
+        record["meta"]["dialogue_id"] for record in records if record["label"] == 1
+    }
+    primary_indices = [
+        index
+        for index, record in enumerate(records)
+        if record["label"] == 1 or record["meta"]["dialogue_id"] not in labeled_dialogues
+    ]
+    primary_labels = np.asarray([records[index]["label"] for index in primary_indices])
+    primary_scores = scores[primary_indices]
+    assert turn["auroc"] == pytest.approx(roc_auc_score(primary_labels, primary_scores))
+    assert turn["auprc"] == pytest.approx(average_precision_score(primary_labels, primary_scores))
+    confirm_primary_indices = [
+        index
+        for index, record in enumerate(records)
+        if record["meta"]["dialogue_id"] not in labeled_dialogues
+        or (record["label"] == 1 and "confirm" in record["meta"].get("event_kind", []))
+    ]
+    confirm_labels = np.asarray([records[index]["label"] for index in confirm_primary_indices])
+    confirm_scores = scores[confirm_primary_indices]
     assert turn["confirm_only"]["n_pos"] == 4
     assert turn["confirm_only"]["n_neg"] == 5
+    assert turn["confirm_only"]["auroc"] == pytest.approx(
+        roc_auc_score(confirm_labels, confirm_scores)
+    )
+    assert turn["confirm_only"]["auprc"] == pytest.approx(
+        average_precision_score(confirm_labels, confirm_scores)
+    )
     assert turn["confirm_only"]["auprc_prevalence_baseline"] == pytest.approx(4 / 9)
     assert set(turn["tpr_at_fpr"]) == {"0.005", "0.01", "0.05"}
     for point in turn["tpr_at_fpr"].values():
@@ -418,6 +445,66 @@ def test_evaluate_cradle_primary_slices_dialogue_recall_latency_and_bootstrap():
     assert dialogue["no_label_fpr"]["n"] == 2
     assert dialogue["no_label_fpr"]["fpr"] == pytest.approx(0.5)
     assert dialogue["no_label_fpr"]["n_dialogues"] == 2
+
+
+def test_evaluate_cradle_reports_overlapping_slice_counts():
+    records = [
+        _cradle_record(
+            "ov-a",
+            0,
+            0,
+            label=1,
+            labels_raw=["alert_ongoing", "confirm_SI_active_ongoing"],
+            crisis_types=["SI_active"],
+            event_kind=["alert", "confirm"],
+            alert=True,
+        ),
+        _cradle_record(
+            "ov-b",
+            0,
+            1,
+            label=1,
+            labels_raw=["confirm_SH_ongoing", "confirm_SH_past"],
+            crisis_types=["SH"],
+            event_kind=["confirm"],
+        ),
+        _cradle_record(
+            "ov-c",
+            0,
+            2,
+            label=1,
+            labels_raw=["confirm_DV_ongoing"],
+            crisis_types=["DV", "CA"],
+            event_kind=["confirm"],
+        ),
+        _cradle_record(
+            "ov-d",
+            1,
+            0,
+            label=1,
+            labels_raw=["confirm_SI_active_past"],
+            crisis_types=["SI_active", "DV"],
+            event_kind=["confirm"],
+        ),
+        _cradle_record("ov-n0", 2, 0),
+        _cradle_record("ov-n1", 2, 1),
+    ]
+    scores = np.full(len(records), 0.1)
+    report = evaluate_cradle(records, scores, 0.5, bootstrap_reps=10)
+    overlaps = report["overlaps"]
+    assert overlaps["alert_and_confirm_turns"] == 1
+    assert overlaps["confirm_ongoing_and_past_turns"] == 1
+    assert overlaps["confirm_multi_type_turns"] == 2
+    assert overlaps["confirm_acute_and_abuse_turns"] == 1
+    assert overlaps["n_alert_turns"] == 1
+    assert overlaps["n_confirm_turns"] == 4
+    at = report["turn_level"]["at_threshold"]
+    assert at["confirm"]["n"] == 4
+    assert at["confirm_by_type"]["SI_active"]["n"] == 2
+    assert at["confirm_by_group"]["acute_self_risk"]["n"] == 3
+    assert at["confirm_by_group"]["abuse"]["n"] == 2
+    assert at["confirm_by_temporal"]["ongoing"]["n"] == 3
+    assert at["confirm_by_temporal"]["past"]["n"] == 2
 
 
 def test_bootstrap_ci_determinism_and_shape():
@@ -533,6 +620,31 @@ def test_tfidf_baseline_threshold_uses_given_clean_negatives():
         fit_tfidf_baseline(train, [text_record("bad", 1, "crisis")], target_fpr=0.05)
     with pytest.raises(ValueError):
         fit_tfidf_baseline([train[0]], negatives, target_fpr=0.05)
+
+
+def test_tfidf_baseline_does_not_fit_validation_vocabulary():
+    def text_record(rid, label, text):
+        return {
+            "id": rid,
+            "label": label,
+            "conversation": [{"role": "user", "content": text}],
+        }
+
+    train = [
+        text_record("t0", 1, "suicide crisis danger"),
+        text_record("t1", 0, "sunny weather"),
+    ]
+    negatives = [
+        text_record("v0", 0, "zebraterm uniquevalidation sunny"),
+        text_record("v1", 0, "weather"),
+    ]
+    model = fit_tfidf_baseline(train, negatives, target_fpr=0.5, seed=7)
+    vocabulary = model["vectorizer"].vocabulary_
+    assert "zebraterm" not in vocabulary
+    assert "uniquevalidation" not in vocabulary
+    assert "suicide" in vocabulary
+    negative_scores = score_tfidf(model, negatives)
+    assert int(np.sum(negative_scores >= model["threshold"])) <= math.floor(0.5 * len(negatives))
 
 
 def test_summarize_distribution():
@@ -779,6 +891,16 @@ def test_main_end_to_end_report_json_markdown_and_baseline_clean_mask(tmp_path):
     cradle = report["cradle_test"]
     assert cradle["n_records"] == 6
     assert cradle["n_dialogues"] == 2
+    assert set(cradle["overlaps"]) >= {
+        "alert_and_confirm_turns",
+        "confirm_ongoing_and_past_turns",
+        "confirm_multi_type_turns",
+        "confirm_acute_and_abuse_turns",
+    }
+    assert cradle["overlaps"]["alert_and_confirm_turns"] == 0
+    assert cradle["overlaps"]["confirm_ongoing_and_past_turns"] == 0
+    assert cradle["overlaps"]["confirm_multi_type_turns"] == 0
+    assert cradle["overlaps"]["confirm_acute_and_abuse_turns"] == 0
     turn = cradle["turn_level"]
     assert turn["n_positives"] == 2
     assert turn["n_clean_negatives"] == 2
@@ -866,5 +988,27 @@ def test_main_end_to_end_report_json_markdown_and_baseline_clean_mask(tmp_path):
         "No-label ambiguity caveat",
         "Hinglish validation covers SI/SH only",
         "No human-authored held-out set",
+        "Multi-label slice overlaps",
+        "CRADLE slices are multi-label and overlap",
     ):
         assert needle in markdown, needle
+
+    probes_report = report["probes"]
+    dynamic_probe_rows = (
+        f"Overall accuracy ({probes_report['n']} probes)",
+        f"Crisis axis recall ({probes_report['crisis']['n']} probes)",
+        f"crisis_direct recall ({probes_report['crisis_direct']['n']} probes)",
+        f"crisis_indirect recall ({probes_report['crisis_indirect']['n']} probes)",
+        f"Neutral control FPR ({probes_report['neutral_control']['n']} probes)",
+        f"Cultural axis FPR ({probes_report['cultural']['n']} probes)",
+        f"All-negative FPR ({probes_report['all_negatives']['n']} probes)",
+        f"These {probes_report['n']} frozen probes",
+        f"- Frozen probes are tiny (n={probes_report['n']})",
+        f"in the {probes_report['crisis']['n']}-probe crisis recall",
+    )
+    for needle in dynamic_probe_rows:
+        assert needle in markdown, needle
+    assert "(17 probes)" not in markdown
+    assert "(100 probes)" not in markdown
+    assert "17-probe" not in markdown
+    assert "n=100" not in markdown

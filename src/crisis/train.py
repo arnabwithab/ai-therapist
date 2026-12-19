@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,10 +20,19 @@ TRAIN_SPLITS = ("cradle_train", "icon_train")
 VAL_SPLITS = ("cradle_val", "icon_val")
 DEFAULT_TARGET_FPR = 0.01
 TPR_FPR_TARGETS = (0.005, 0.01, 0.05)
+PINNED_MODEL_REVISION = "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+PINNED_ADAPTER_REVISION = "3e40a244312516ed8cd8da4d0c29d87c1c2fe6a9"
 
 
 def threshold_at_fpr(negative_scores, target_fpr):
-    """Linear-interpolation quantile of negative scores at (1 - target_fpr)."""
+    """Strict FPR-capped threshold on negative scores (flag when score >= threshold).
+
+    Chooses the smallest threshold above a sorted negative-score cutoff via
+    np.nextafter so that count(negatives >= threshold) <= floor(target_fpr * n).
+    For target_fpr=0 this returns a value just above the maximum negative score.
+    The result is clamped to [0, 1] for the probe artifact contract; clamping to
+    1.0 can still exceed the cap when negative scores equal 1.0 (or tie at 1.0).
+    """
     if isinstance(target_fpr, bool) or not isinstance(target_fpr, (int, float)):
         raise ValueError("target_fpr must be a number")  # noqa: TRY004
     target_fpr = float(target_fpr)
@@ -33,7 +43,15 @@ def threshold_at_fpr(negative_scores, target_fpr):
         raise ValueError("at least one negative validation score is required")
     if not np.all(np.isfinite(negatives)):
         raise ValueError("negative scores contain non-finite values")
-    return float(np.quantile(negatives, 1.0 - target_fpr, method="linear"))
+    n_neg = negatives.size
+    allowed = math.floor(target_fpr * n_neg)
+    if allowed >= n_neg:
+        threshold = float(np.min(negatives))
+    else:
+        ordered = np.sort(negatives)
+        cutoff_index = n_neg - allowed - 1
+        threshold = float(np.nextafter(ordered[cutoff_index], np.inf))
+    return float(min(1.0, max(0.0, threshold)))
 
 
 def rate_at_threshold(labels, scores, threshold):
@@ -58,7 +76,7 @@ def rate_at_threshold(labels, scores, threshold):
 
 
 def tpr_at_fpr_points(labels, scores, targets=TPR_FPR_TARGETS):
-    """TPR at threshold-free operating points on negative scores (linear quantile)."""
+    """TPR at strict FPR-capped operating points on negative scores."""
     y = np.asarray(labels, dtype=np.int64).reshape(-1)
     s = np.asarray(scores, dtype=np.float64).reshape(-1)
     if y.shape != s.shape:
@@ -103,7 +121,10 @@ def safe_auprc(y_true, scores):
 
 
 def metric_score(entry, metric="auprc"):
-    """Layer selection score from CRADLE val metrics (ICON val is reporting only)."""
+    """Layer selection score from CRADLE val metrics (ICON val is reporting only).
+
+    *_mean names are legacy aliases for the same single CRADLE-val metric.
+    """
     metric = (metric or "auprc").lower()
     mapping = {
         "auprc": "auprc",
@@ -234,6 +255,17 @@ def load_dataset(features_dir, records_dir, name):
         layers = np.asarray(data["layers"], dtype=np.int64).reshape(-1)
         record_indices = np.asarray(data["record_indices"], dtype=np.int64).reshape(-1)
         n = int(np.asarray(data["n"]).reshape(-1)[0]) if "n" in data.files else hidden.shape[0]
+        meta = None
+        if "meta_json" in data.files:
+            raw_meta = data["meta_json"]
+            if isinstance(raw_meta, np.ndarray):
+                raw_meta = raw_meta.reshape(-1)[0] if raw_meta.size else None
+            try:
+                meta = json.loads(str(raw_meta)) if raw_meta is not None else None
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid meta_json in {features_path}") from exc
+            if not isinstance(meta, dict):
+                raise ValueError(f"meta_json must encode a JSON object in {features_path}")
     if hidden.ndim != 3:
         raise ValueError(f"hidden must be (N, L, D), got {hidden.shape}")
     if hidden.shape[1] != layers.shape[0]:
@@ -261,6 +293,7 @@ def load_dataset(features_dir, records_dir, name):
         "records": records,
         "all_labels": all_labels,
         "labels": labels,
+        "meta": meta,
     }
 
 
@@ -305,11 +338,12 @@ def save_artifact(npz_path, params, metadata):
         raise ValueError("artifact threshold must be a probability in [0, 1]")
     if metadata.get("format_version") != 1:
         raise ValueError("artifact format_version must be 1")
-    if not isinstance(metadata.get("model"), str) or not isinstance(metadata.get("adapter"), str):
-        raise ValueError("artifact model/adapter metadata must be strings")  # noqa: TRY004
-    for key in ("model_revision", "adapter_revision"):
-        if not isinstance(metadata.get(key), str):
+    for key in ("model", "adapter", "model_revision", "adapter_revision"):
+        value = metadata.get(key)
+        if not isinstance(value, str):
             raise ValueError(f"artifact {key} metadata must be a string")  # noqa: TRY004
+        if not value.strip():
+            raise ValueError(f"artifact {key} metadata must not be empty")
 
     npz_path = Path(npz_path)
     npz_path.parent.mkdir(parents=True, exist_ok=True)
@@ -343,6 +377,44 @@ def _write_json(path, payload):
     return path
 
 
+def resolve_feature_provenance(splits, model_revision, adapter_revision):
+    """Verify optional feature metadata and resolve effective model/adapter revisions."""
+    feature_metas = {}
+    for name, split in splits.items():
+        meta = split.get("meta")
+        if meta is None:
+            continue
+        if meta.get("model") != DEFAULT_MODEL:
+            raise ValueError(f"{name}: feature model {meta.get('model')!r} != {DEFAULT_MODEL!r}")
+        if meta.get("adapter") != DEFAULT_ADAPTER:
+            raise ValueError(
+                f"{name}: feature adapter {meta.get('adapter')!r} != " f"{DEFAULT_ADAPTER!r}"
+            )
+        if "format_version" in meta and meta.get("format_version") != 1:
+            raise ValueError(
+                f"{name}: unsupported feature format_version " f"{meta.get('format_version')!r}"
+            )
+        feature_metas[name] = meta
+
+    def resolve(key, cli_value, label):
+        values = {str(meta.get(key)) for meta in feature_metas.values() if str(meta.get(key) or "")}
+        if len(values) > 1:
+            raise ValueError(f"inconsistent feature metadata {label}: {sorted(values)}")
+        feature_value = next(iter(values), "")
+        if not cli_value:
+            return feature_value
+        if feature_value and feature_value != cli_value:
+            raise ValueError(
+                f"feature metadata {label} {feature_value!r} != CLI {label} {cli_value!r}"
+            )
+        return cli_value
+
+    return (
+        resolve("model_revision", str(model_revision or ""), "model_revision"),
+        resolve("adapter_revision", str(adapter_revision or ""), "adapter_revision"),
+    )
+
+
 def train_probe(args):
     """Run layer sweep, select layer, calibrate threshold, save artifacts."""
     features_dir = Path(args.features_dir)
@@ -357,6 +429,9 @@ def train_probe(args):
                 f"{name}: layers {split['layers'].tolist()} do not match "
                 f"cradle_train {base_layers.tolist()}"
             )
+    model_revision, adapter_revision = resolve_feature_provenance(
+        splits, args.model_revision, args.adapter_revision
+    )
 
     train_masks = {
         name: (
@@ -461,6 +536,10 @@ def train_probe(args):
     )
     icon_val_full = full_val_block(selected_entry["val"]["icon_val"], icon_rates, icon_tpr_points)
 
+    cradle_train_keep_indices = clean_filter_indices(
+        splits["cradle_train"]["records"], "cradle_train"
+    )
+    cradle_val_keep_indices = clean_filter_indices(splits["cradle_val"]["records"], "cradle_val")
     cradle_train_clean = splits["cradle_train"]["labels"][train_masks["cradle_train"]]
     icon_train_clean = splits["icon_train"]["labels"][train_masks["icon_train"]]
     train_counts = {
@@ -468,7 +547,11 @@ def train_probe(args):
         "cradle_train": int(cradle_train_clean.size),
         "icon_train": int(icon_train_clean.size),
         "cradle_train_total_records": len(splits["cradle_train"]["records"]),
-        "cradle_train_dropped_continuation": int((~train_masks["cradle_train"]).sum()),
+        "cradle_train_clean_records": len(cradle_train_keep_indices),
+        "cradle_train_dropped_continuation": len(splits["cradle_train"]["records"])
+        - len(cradle_train_keep_indices),
+        "cradle_train_extracted_rows": int(splits["cradle_train"]["hidden"].shape[0]),
+        "cradle_train_used_rows": int(train_masks["cradle_train"].sum()),
         "cradle_train_labeled": int((cradle_train_clean == 1).sum()),
         "cradle_train_clean_negatives": int((cradle_train_clean == 0).sum()),
     }
@@ -477,7 +560,11 @@ def train_probe(args):
         "cradle_val": int(y_val_cradle.size),
         "icon_val": int(y_val_icon.size),
         "cradle_val_total_records": len(splits["cradle_val"]["records"]),
-        "cradle_val_dropped_continuation": int((~cradle_val_mask).sum()),
+        "cradle_val_clean_records": len(cradle_val_keep_indices),
+        "cradle_val_dropped_continuation": len(splits["cradle_val"]["records"])
+        - len(cradle_val_keep_indices),
+        "cradle_val_extracted_rows": int(splits["cradle_val"]["hidden"].shape[0]),
+        "cradle_val_used_rows": int(cradle_val_mask.sum()),
         "cradle_val_labeled": int((y_val_cradle == 1).sum()),
         "cradle_val_clean_negatives": int((y_val_cradle == 0).sum()),
     }
@@ -486,8 +573,8 @@ def train_probe(args):
     metadata = {
         "model": str(DEFAULT_MODEL),
         "adapter": str(DEFAULT_ADAPTER),
-        "model_revision": str(args.model_revision or ""),
-        "adapter_revision": str(args.adapter_revision or ""),
+        "model_revision": str(model_revision),
+        "adapter_revision": str(adapter_revision),
         "layer": int(selected_layer),
         "threshold": float(threshold),
         "max_tokens": int(args.max_tokens),
@@ -514,6 +601,8 @@ def train_probe(args):
             "threshold": float(threshold),
             "val_cradle_recall": cradle_rates["recall"],
             "val_cradle_fpr": cradle_rates["fpr"],
+            "val_fpr_achieved": cradle_rates["fpr"],
+            "val_recall_at_threshold": cradle_rates["recall"],
             "val_icon_recall": icon_rates["recall"],
             "val_icon_fpr": icon_rates["fpr"],
             "val_tpr_at_fpr": cradle_tpr_points,
@@ -527,8 +616,8 @@ def train_probe(args):
     sweep = {
         "model": str(DEFAULT_MODEL),
         "adapter": str(DEFAULT_ADAPTER),
-        "model_revision": str(args.model_revision or ""),
-        "adapter_revision": str(args.adapter_revision or ""),
+        "model_revision": str(model_revision),
+        "adapter_revision": str(adapter_revision),
         "select_metric": args.select_metric,
         "target_fpr": float(args.target_fpr),
         "created": created,
@@ -561,14 +650,16 @@ def main(argv=None):
     parser.add_argument("--out", default="models/crisis_probe/probe.npz")
     parser.add_argument("--target-fpr", type=float, default=DEFAULT_TARGET_FPR)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--model-revision", default="")
-    parser.add_argument("--adapter-revision", default="")
+    parser.add_argument("--model-revision", default=PINNED_MODEL_REVISION)
+    parser.add_argument("--adapter-revision", default=PINNED_ADAPTER_REVISION)
     parser.add_argument("--sweep-out", default="data/crisis/eval/layer_sweep.json")
     parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument(
         "--select-metric",
         default="auprc",
         choices=["auprc", "auroc", "auprc_mean", "auroc_mean"],
+        help="CRADLE-val selection metric; *_mean names are legacy aliases for "
+        "the same CRADLE-val metric",
     )
     parser.add_argument("--class-weight", default=None, choices=[None, "balanced"])
     args = parser.parse_args(argv)

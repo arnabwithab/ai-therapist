@@ -81,8 +81,11 @@ def clean_filter_indices(records, dataset_name=None):
     """
     if not records:
         return []
-    if dataset_name is not None:
-        is_cradle = str(dataset_name).startswith("cradle")
+    name = str(dataset_name) if dataset_name is not None else ""
+    if name.startswith("cradle"):
+        is_cradle = True
+    elif name.startswith(("icon", "probe")):
+        is_cradle = False
     else:
         is_cradle = any(str(record.get("source", "")) == "cradle" for record in records)
     if not is_cradle:
@@ -167,7 +170,7 @@ def iter_batches(items, batch_size):
         yield items[start : start + batch_size]
 
 
-def save_features_npz(path, hidden, layers, record_indices):
+def save_features_npz(path, hidden, layers, record_indices, metadata=None):
     """Atomically write an (N, L, D) float16 hidden-state npz file."""
     hidden = np.asarray(hidden, dtype=np.float16)
     layers = np.asarray(layers, dtype=np.int64).reshape(-1)
@@ -178,39 +181,47 @@ def save_features_npz(path, hidden, layers, record_indices):
         raise ValueError("layers length must match hidden.shape[1]")
     if record_indices.shape[0] != hidden.shape[0]:
         raise ValueError("record_indices length must match hidden.shape[0]")
+    payload = {
+        "hidden": hidden,
+        "layers": layers,
+        "n": np.asarray(hidden.shape[0], dtype=np.int64),
+        "record_indices": record_indices,
+    }
+    if metadata is not None:
+        payload["meta_json"] = np.asarray(json.dumps(metadata, sort_keys=True))
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(path.name + ".tmp")
     with open(tmp_path, "wb") as handle:
-        np.savez(
-            handle,
-            hidden=hidden,
-            layers=layers,
-            n=np.asarray(hidden.shape[0], dtype=np.int64),
-            record_indices=record_indices,
-        )
+        np.savez(handle, **payload)
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(tmp_path, path)
     return path
 
 
-def load_model_and_tokenizer(model_name, adapter_name, device):
+def load_model_and_tokenizer(
+    model_name, adapter_name, device, model_revision="", adapter_revision=""
+):
     """Load the frozen base model + LoRA adapter and a left-padding tokenizer."""
     import torch
     from peft import PeftModel
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(model_name)
+    model_kwargs = {"revision": model_revision} if model_revision else {}
+    adapter_kwargs = {"revision": adapter_revision} if adapter_revision else {}
+    tokenizer = AutoTokenizer.from_pretrained(model_name, **model_kwargs)
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:
         if tokenizer.eos_token_id is None:
             raise ValueError("tokenizer has neither pad_token_id nor eos_token_id")
         tokenizer.pad_token = tokenizer.eos_token
 
-    base = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=torch.bfloat16)
+    base = AutoModelForCausalLM.from_pretrained(
+        model_name, torch_dtype=torch.bfloat16, **model_kwargs
+    )
     if adapter_name:
-        model = PeftModel.from_pretrained(base, adapter_name)
+        model = PeftModel.from_pretrained(base, adapter_name, **adapter_kwargs)
     else:
         model = base
     model.eval()
@@ -261,28 +272,28 @@ def extract_dataset(
         f"[{dataset_name}] filter={record_filter} selected={len(indices)} "
         f"of {len(records)} records"
     )
-    selected = [records[index] for index in indices]
-
-    rendered_ids = []
-    for record in selected:
-        rendered = render_probe_text(tokenizer, record["conversation"], max_tokens=max_tokens)
-        input_ids = rendered["input_ids"]
-        if not input_ids:
-            raise ValueError(
-                f"rendered conversation is empty for {dataset_name} record {record.get('id')!r}"
-            )
-        rendered_ids.append(input_ids)
-
     pad_id = tokenizer.pad_token_id
     if pad_id is None:
         pad_id = tokenizer.eos_token_id
 
-    outputs = []
+    hidden = None
     actual_layers = None
-    n_batches = (len(rendered_ids) + batch_size - 1) // batch_size
+    offset = 0
+    n_batches = (len(indices) + batch_size - 1) // batch_size
     dataset_start = time.perf_counter()
-    for batch_index, batch_id_lists in enumerate(iter_batches(rendered_ids, batch_size), start=1):
+    for batch_index, batch_indices in enumerate(iter_batches(indices, batch_size), start=1):
         batch_start = time.perf_counter()
+        batch_id_lists = []
+        for record_index in batch_indices:
+            record = records[record_index]
+            rendered = render_probe_text(tokenizer, record["conversation"], max_tokens=max_tokens)
+            input_ids = rendered["input_ids"]
+            if not input_ids:
+                raise ValueError(
+                    f"rendered conversation is empty for {dataset_name} "
+                    f"record {record.get('id')!r}"
+                )
+            batch_id_lists.append(input_ids)
         input_ids, attention_mask, valid_last = collate_padded(batch_id_lists, pad_id)
         if not all(valid_last):
             raise ValueError("padded batch has a row without a final real token")
@@ -307,9 +318,15 @@ def extract_dataset(
         ]
         # (L, B, D) -> (B, L, D)
         batch_features = np.stack(layer_features, axis=1).astype(np.float16, copy=False)
-        outputs.append(batch_features)
-        elapsed = time.perf_counter() - batch_start
+        if hidden is None:
+            hidden = np.empty(
+                (len(indices), len(actual_layers), batch_features.shape[2]),
+                dtype=np.float16,
+            )
         n_rows = len(batch_id_lists)
+        hidden[offset : offset + n_rows] = batch_features
+        offset += n_rows
+        elapsed = time.perf_counter() - batch_start
         n_tokens = sum(len(row) for row in batch_id_lists)
         throughput = n_rows / elapsed if elapsed > 0 else float("inf")
         token_rate = n_tokens / elapsed if elapsed > 0 else float("inf")
@@ -319,7 +336,6 @@ def extract_dataset(
             f"{token_rate:.0f} tok/s)"
         )
 
-    hidden = np.concatenate(outputs, axis=0)
     elapsed_total = time.perf_counter() - dataset_start
     rate = hidden.shape[0] / elapsed_total if elapsed_total > 0 else float("inf")
     print(
@@ -347,6 +363,8 @@ def main(argv=None):
     parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--adapter", default=DEFAULT_ADAPTER)
+    parser.add_argument("--model-revision", default="")
+    parser.add_argument("--adapter-revision", default="")
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args(argv)
 
@@ -365,7 +383,21 @@ def main(argv=None):
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    model, tokenizer = load_model_and_tokenizer(args.model, args.adapter, args.device)
+    model, tokenizer = load_model_and_tokenizer(
+        args.model,
+        args.adapter,
+        args.device,
+        model_revision=args.model_revision,
+        adapter_revision=args.adapter_revision,
+    )
+    feature_meta = {
+        "model": str(args.model),
+        "adapter": str(args.adapter),
+        "model_revision": str(args.model_revision or ""),
+        "adapter_revision": str(args.adapter_revision or ""),
+        "max_tokens": int(args.max_tokens),
+        "format_version": 1,
+    }
 
     for dataset_name in datasets:
         records_path = records_dir / f"{dataset_name}.jsonl"
@@ -386,7 +418,7 @@ def main(argv=None):
             record_filter=args.record_filter,
         )
         out_path = out_dir / f"{dataset_name}.npz"
-        save_features_npz(out_path, hidden, layers, record_indices)
+        save_features_npz(out_path, hidden, layers, record_indices, metadata=feature_meta)
         print(f"[{dataset_name}] wrote {out_path}")
 
 

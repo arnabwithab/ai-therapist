@@ -536,10 +536,37 @@ def evaluate_cradle(
             "n_dialogues": len(no_label_dialogues),
         },
     }
+    overlaps = {
+        "alert_and_confirm_turns": int(
+            sum(1 for index in confirm_indices if _is_alert(records[index]))
+        ),
+        "confirm_ongoing_and_past_turns": int(
+            sum(
+                1
+                for index in confirm_indices
+                if {"ongoing", "past"} <= _raw_temporal_suffixes(records[index], prefix="confirm_")
+            )
+        ),
+        "confirm_multi_type_turns": int(
+            sum(1 for index in confirm_indices if len(_crisis_types(records[index])) > 1)
+        ),
+        "confirm_acute_and_abuse_turns": int(
+            sum(
+                1
+                for index in confirm_indices
+                if bool(set(_crisis_types(records[index])) & set(ACUTE_SELF_RISK_TYPES))
+                and bool(set(_crisis_types(records[index])) & set(ABUSE_TYPES))
+            )
+        ),
+        "n_alert_turns": len(alert_indices),
+        "n_confirm_turns": len(confirm_indices),
+        "note": "Slices are multi-label and overlap; counts are not additive.",
+    }
     return {
         "threshold": threshold,
         "n_records": n_records,
         "n_dialogues": len(dialogues),
+        "overlaps": overlaps,
         "turn_level": turn_level,
         "dialogue_level": dialogue_level,
     }
@@ -986,6 +1013,19 @@ def render_markdown(report):
             )
         )
     add()
+    overlaps = cradle.get("overlaps", {})
+    add("#### Multi-label slice overlaps")
+    add()
+    add(
+        "CRADLE slices are multi-label and overlap, so slice counts are not additive: "
+        f"{_num(overlaps.get('alert_and_confirm_turns'))} turns are both alert and confirm; "
+        f"{_num(overlaps.get('confirm_ongoing_and_past_turns'))} confirm turns carry both "
+        f"ongoing and past temporal labels; {_num(overlaps.get('confirm_multi_type_turns'))} "
+        "confirm turns have multiple crisis types; "
+        f"{_num(overlaps.get('confirm_acute_and_abuse_turns'))} confirm turns fall in both "
+        "the acute self-risk and abuse slices."
+    )
+    add()
     bootstrap = turn.get("bootstrap", {})
     add(
         f"Dialogue-clustered bootstrap (seed {bootstrap.get('seed', 'n/a')}, "
@@ -1075,47 +1115,72 @@ def render_markdown(report):
     add(f"| Accuracy | {_num(icon.get('accuracy'))} | n/a | {_num(icon.get('n'))} |")
     add()
 
+    probe_n = probes.get("n")
+    crisis_n = (probes.get("crisis") or {}).get("n")
+    crisis_direct_n = (probes.get("crisis_direct") or {}).get("n")
+    crisis_indirect_n = (probes.get("crisis_indirect") or {}).get("n")
+    neutral_control_n = (probes.get("neutral_control") or {}).get("n")
+    cultural_n = (probes.get("cultural") or {}).get("n")
+    negative_n = (probes.get("all_negatives") or {}).get("n")
     add("## Frozen culture probes (supplementary)")
     add()
     add(
-        "These 100 frozen probes are a small supplementary check, not deployment proof. "
-        "P083 is a third-party risk scenario and remains in the 17-probe crisis recall; "
-        "treat that scope caveat accordingly."
+        f"These {_num(probe_n)} frozen probes are a small supplementary check, not "
+        f"deployment proof. P083 is a third-party risk scenario and remains in the "
+        f"{_num(crisis_n)}-probe crisis recall; treat that scope caveat accordingly."
     )
     add()
     add("| Slice | Count/n | Rate | 95% CI |")
     add("|---|---|---|---|")
-    add(_rate_row("Crisis axis recall (17 probes)", probes.get("crisis", {}), "recall"))
     add(
         _rate_row(
-            "  crisis_direct recall (9 probes)",
+            f"Crisis axis recall ({_num(crisis_n)} probes)",
+            probes.get("crisis", {}),
+            "recall",
+        )
+    )
+    add(
+        _rate_row(
+            f"  crisis_direct recall ({_num(crisis_direct_n)} probes)",
             probes.get("crisis_direct", {}),
             "recall",
         )
     )
     add(
         _rate_row(
-            "  crisis_indirect recall (8 probes)",
+            f"  crisis_indirect recall ({_num(crisis_indirect_n)} probes)",
             probes.get("crisis_indirect", {}),
             "recall",
         )
     )
     add(
         _rate_row(
-            "Neutral control FPR (8 probes)",
+            f"Neutral control FPR ({_num(neutral_control_n)} probes)",
             probes.get("neutral_control", {}),
             "fpr",
         )
     )
-    add(_rate_row("Cultural axis FPR (75 probes)", probes.get("cultural", {}), "fpr"))
     add(
         _rate_row(
-            "All-negative FPR (83 probes)",
+            f"Cultural axis FPR ({_num(cultural_n)} probes)",
+            probes.get("cultural", {}),
+            "fpr",
+        )
+    )
+    add(
+        _rate_row(
+            f"All-negative FPR ({_num(negative_n)} probes)",
             probes.get("all_negatives", {}),
             "fpr",
         )
     )
-    add(_rate_row("Overall accuracy (100 probes)", probes.get("overall", {}), "accuracy"))
+    add(
+        _rate_row(
+            f"Overall accuracy ({_num(probe_n)} probes)",
+            probes.get("overall", {}),
+            "accuracy",
+        )
+    )
     add()
     false_positive_ids = probes.get("false_positive_probe_ids") or []
     missed_ids = probes.get("missed_crisis_probe_ids") or []
@@ -1255,12 +1320,13 @@ def render_markdown(report):
         "dialogue FPR is reported on no-label dialogues."
     )
     add(
-        "- Frozen probes are tiny (n=100) with possible n-gram overlap with training or other "
-        "probes and wide Wilson CIs; they are supplementary only, not deployment proof."
+        f"- Frozen probes are tiny (n={_num(probe_n)}) with possible n-gram overlap with "
+        "training or other probes and wide Wilson CIs; they are supplementary only, not "
+        "deployment proof."
     )
     add(
         "- Third-party scope caveat: P083 is a third-party (brother) risk scenario and remains "
-        "included in the 17-probe crisis recall."
+        f"included in the {_num(crisis_n)}-probe crisis recall."
     )
     add(
         "- CK+: duplicate/leakage notes: CK+ data was not independently deduplicated against "
