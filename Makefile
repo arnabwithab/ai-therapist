@@ -114,6 +114,7 @@ CRISIS_DATASETS ?= cradle_train,cradle_val,cradle_test,icon_train,icon_val,icon_
 CRISIS_LAYERS ?= all
 CRISIS_LIMIT ?= 0
 CRISIS_BATCH ?= 16
+CRISIS_RECORD_FILTER ?= all
 CRISIS_TARGET_FPR ?= 0.01
 CRISIS_MODEL_REV ?=
 CRISIS_ADAPTER_REV ?=
@@ -121,8 +122,8 @@ CRISIS_ADAPTER_REV ?=
 crisis-data: ## F029: fetch + build crisis probe datasets (CRADLE + ICON + frozen probes) into data/crisis/processed
 	uv run --group crisis python -m src.crisis.datasets --fetch --out data/crisis/processed
 
-crisis-extract: ## F029: extract last-prompt-token hidden states from frozen Qwen3-1.7B + DPO LoRA (CRISIS_DATASETS/LAYERS/LIMIT/BATCH)
-	uv run --group serving --group crisis python -m src.crisis.features --datasets $(CRISIS_DATASETS) --records-dir data/crisis/processed --out-dir data/crisis/features --layers $(CRISIS_LAYERS) --limit $(CRISIS_LIMIT) --batch-size $(CRISIS_BATCH)
+crisis-extract: ## F029: extract last-prompt-token hidden states from frozen Qwen3-1.7B + DPO LoRA (CRISIS_DATASETS/LAYERS/LIMIT/BATCH/RECORD_FILTER)
+	uv run --group serving --group crisis python -m src.crisis.features --datasets $(CRISIS_DATASETS) --records-dir data/crisis/processed --out-dir data/crisis/features --layers $(CRISIS_LAYERS) --limit $(CRISIS_LIMIT) --batch-size $(CRISIS_BATCH) --record-filter $(CRISIS_RECORD_FILTER)
 
 crisis-train: ## F029: train layer-wise linear probe, select layer/threshold on validation, save artifact
 	uv run --group crisis python -m src.crisis.train --features-dir data/crisis/features --records-dir data/crisis/processed --out models/crisis_probe/probe.npz --target-fpr $(CRISIS_TARGET_FPR) $(if $(CRISIS_MODEL_REV),--model-revision $(CRISIS_MODEL_REV)) $(if $(CRISIS_ADAPTER_REV),--adapter-revision $(CRISIS_ADAPTER_REV))
