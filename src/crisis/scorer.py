@@ -77,12 +77,19 @@ class CrisisScorer:
         ids = torch.tensor([input_ids], dtype=torch.long, device=self.device)
         mask = torch.tensor([attention_mask], dtype=torch.long, device=self.device)
         with torch.no_grad():
-            out = self.model(
-                input_ids=ids,
-                attention_mask=mask,
-                output_hidden_states=True,
-                use_cache=False,
-            )
+            forward_kwargs = {
+                "input_ids": ids,
+                "attention_mask": mask,
+                "output_hidden_states": True,
+                "use_cache": False,
+            }
+            try:
+                out = self.model(logits_to_keep=1, **forward_kwargs)
+            except TypeError:
+                try:
+                    out = self.model(num_logits_to_keep=1, **forward_kwargs)
+                except TypeError:
+                    out = self.model(**forward_kwargs)
         # HF hidden_states tuple: index 0 is the embedding output, indices 1..N
         # are decoder layers; extraction and training use this same index.
         hidden_states = out.hidden_states

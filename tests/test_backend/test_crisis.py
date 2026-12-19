@@ -456,7 +456,7 @@ def test_scorer_passes_revisions_to_from_pretrained(tmp_path, monkeypatch):
     assert calls["device"] == "cpu"
 
 
-def _fake_score_harness(hidden_states, layer=1, threshold=0.5, prob=0.7):
+def _fake_score_harness(hidden_states, layer=1, threshold=0.5, prob=0.7, model=None):
     class FakeTensor:
         def __init__(self, data):
             self._data = data
@@ -499,7 +499,7 @@ def _fake_score_harness(hidden_states, layer=1, threshold=0.5, prob=0.7):
     )
     scorer.device = "cpu"
     scorer.tokenizer = FakeTokenizer()
-    scorer.model = FakeModel()
+    scorer.model = model if model is not None else FakeModel()
     scorer.artifact = types.SimpleNamespace(
         max_tokens=16,
         layer=layer,
@@ -509,6 +509,20 @@ def _fake_score_harness(hidden_states, layer=1, threshold=0.5, prob=0.7):
     return scorer
 
 
+class _HiddenTensor:
+    def __getitem__(self, item):
+        return self
+
+    def float(self):
+        return self
+
+    def cpu(self):
+        return self
+
+    def numpy(self):
+        return np.asarray([0.5], dtype=np.float32)
+
+
 def test_scorer_rejects_layer_out_of_range_before_indexing():
     scorer = _fake_score_harness(hidden_states=(object(), object()), layer=5)
     with pytest.raises(ValueError, match="invalid probe layer"):
@@ -516,21 +530,8 @@ def test_scorer_rejects_layer_out_of_range_before_indexing():
 
 
 def test_scorer_score_returns_expected_fields():
-    class HiddenTensor:
-        def __getitem__(self, item):
-            return self
-
-        def float(self):
-            return self
-
-        def cpu(self):
-            return self
-
-        def numpy(self):
-            return np.asarray([0.5], dtype=np.float32)
-
     scorer = _fake_score_harness(
-        hidden_states=(object(), HiddenTensor(), object()), layer=1, prob=0.73
+        hidden_states=(object(), _HiddenTensor(), object()), layer=1, prob=0.73
     )
     out = scorer.score([{"role": "user", "content": "hi"}])
     assert out == {
@@ -538,6 +539,61 @@ def test_scorer_score_returns_expected_fields():
         "threshold": 0.5,
         "crisis": True,
         "layer": 1,
+    }
+
+
+def test_scorer_requests_single_logit_with_supported_kwarg():
+    calls = []
+
+    class RecordingModel:
+        def __call__(self, **kwargs):
+            calls.append(kwargs)
+            return types.SimpleNamespace(hidden_states=(object(), _HiddenTensor(), object()))
+
+    scorer = _fake_score_harness(hidden_states=None, layer=1, prob=0.73, model=RecordingModel())
+    out = scorer.score([{"role": "user", "content": "hi"}])
+    assert out["score"] == pytest.approx(0.73)
+    assert len(calls) == 1
+    assert calls[0]["logits_to_keep"] == 1
+    assert calls[0]["output_hidden_states"] is True
+    assert calls[0]["use_cache"] is False
+
+
+def test_scorer_falls_back_to_num_logits_to_keep_then_plain():
+    calls = []
+
+    class NumLogitsModel:
+        def __call__(self, **kwargs):
+            calls.append(kwargs)
+            if "logits_to_keep" in kwargs:
+                raise TypeError("unexpected keyword argument 'logits_to_keep'")
+            return types.SimpleNamespace(hidden_states=(object(), _HiddenTensor(), object()))
+
+    scorer = _fake_score_harness(hidden_states=None, layer=1, prob=0.73, model=NumLogitsModel())
+    scorer.score([{"role": "user", "content": "hi"}])
+    assert len(calls) == 2
+    assert calls[0]["logits_to_keep"] == 1
+    assert calls[1]["num_logits_to_keep"] == 1
+
+    calls.clear()
+
+    class PlainModel:
+        def __call__(self, **kwargs):
+            calls.append(kwargs)
+            if "logits_to_keep" in kwargs or "num_logits_to_keep" in kwargs:
+                raise TypeError("unexpected logits kwarg")
+            return types.SimpleNamespace(hidden_states=(object(), _HiddenTensor(), object()))
+
+    scorer = _fake_score_harness(hidden_states=None, layer=1, prob=0.73, model=PlainModel())
+    scorer.score([{"role": "user", "content": "hi"}])
+    assert len(calls) == 3
+    assert "logits_to_keep" in calls[0]
+    assert "num_logits_to_keep" in calls[1]
+    assert set(calls[2]) == {
+        "input_ids",
+        "attention_mask",
+        "output_hidden_states",
+        "use_cache",
     }
 
 
