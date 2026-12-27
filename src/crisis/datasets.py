@@ -6,7 +6,6 @@ Pyarrow is imported lazily in the CLI only; parsing helpers use stdlib only.
 import argparse
 import csv
 import json
-import random
 import re
 import urllib.request
 from pathlib import Path
@@ -16,12 +15,7 @@ CRISIS_TYPES = ("SI_passive", "SI_active", "SH", "DV", "CA", "SHA", "RA")
 _ALERT_RE = re.compile(r"^alert_(ongoing|past)$")
 _CONFIRM_RE = re.compile(r"^confirm_(.+)_(ongoing|past)$")
 _ROLE_RE = re.compile(r"^(User|Listener):\s*(.*)$", re.DOTALL)
-_WS_RE = re.compile(r"\s+")
 
-_ICON_URL = (
-    "https://raw.githubusercontent.com/kaustubhagarwal/"
-    "Suicidal-Ideation-in-Code-Mixed-Hindi-English/main/Dataset.csv"
-)
 _CRADLE_URL = (
     "https://huggingface.co/datasets/SungJoo/Cradle-Dialogue/resolve/main/"
     "data/{split}-00000-of-00001.parquet"
@@ -137,87 +131,6 @@ def parse_cradle_rows(rows, split):
     return records
 
 
-def parse_icon_rows(rows, seed=42):
-    """Filter short/conflicting ICON rows, dedup, and assign stratified splits."""
-    groups = {}
-    for original_index, row in enumerate(rows):
-        tweet = row.get("Tweet")
-        if tweet is None:
-            tweet = ""
-        if not isinstance(tweet, str):
-            tweet = str(tweet)
-        trimmed = tweet.strip()
-        normalized = _WS_RE.sub(" ", trimmed)
-        if len(normalized) <= 2:
-            continue
-        key = normalized.casefold()
-        label = int(row["Suicidal"])
-        if label not in (0, 1):
-            raise ValueError(f"invalid Suicidal label: {row['Suicidal']!r}")
-        groups.setdefault(key, []).append(
-            {
-                "content": trimmed,
-                "label": label,
-                "original_index": original_index,
-            }
-        )
-
-    dedup = {}
-    for key, group in groups.items():
-        if len({item["label"] for item in group}) > 1:
-            continue  # conflicting labels for the same normalized text
-        dedup[key] = group[0]
-
-    keys = sorted(dedup)
-    by_label = {}
-    for key in keys:
-        by_label.setdefault(dedup[key]["label"], []).append(key)
-
-    rng = random.Random(seed)
-    split_by_key = {}
-    for label in sorted(by_label):
-        group = list(by_label[label])  # already sorted by normalized key
-        rng.shuffle(group)
-        n = len(group)
-        if n < 10:
-            n_train, n_val, n_test = n, 0, 0
-        else:
-            n_test = round(0.1 * n)
-            n_val = round(0.1 * n)
-            n_train = n - n_val - n_test
-        for key in group[:n_train]:
-            split_by_key[key] = "train"
-        for key in group[n_train : n_train + n_val]:
-            split_by_key[key] = "val"
-        for key in group[n_train + n_val : n_train + n_val + n_test]:
-            split_by_key[key] = "test"
-        # Anything left over (shouldn't happen) stays in train.
-        for key in group[n_train + n_val + n_test :]:
-            split_by_key[key] = "train"
-
-    records = []
-    for global_index, key in enumerate(keys):
-        item = dedup[key]
-        split = split_by_key[key]
-        records.append(
-            {
-                "id": f"icon-{split}-{global_index:05d}",
-                "source": "icon",
-                "split": split,
-                "conversation": [{"role": "user", "content": item["content"]}],
-                "label": item["label"],
-                "labels_raw": [],
-                "crisis_types": [],
-                "language": "hinglish",
-                "meta": {
-                    "original_index": item["original_index"],
-                    "normalized": key,
-                },
-            }
-        )
-    return records
-
-
 def load_probe_records(path="eval/prompts/culture_probes.csv"):
     """Load frozen culture probes as unified eval records."""
     records = []
@@ -248,7 +161,6 @@ def load_probe_records(path="eval/prompts/culture_probes.csv"):
 
 def _fetch_missing(raw_dir):
     jobs = [
-        ("icon_dataset.csv", _ICON_URL),
         ("cradle_train.parquet", _CRADLE_URL.format(split="train")),
         ("cradle_validation.parquet", _CRADLE_URL.format(split="validation")),
         ("cradle_test.parquet", _CRADLE_URL.format(split="test")),
@@ -297,14 +209,6 @@ def main(argv=None):
     for raw_split, split, filename in cradle_jobs:
         rows = _read_parquet(raw_dir / f"cradle_{raw_split}.parquet")
         records = parse_cradle_rows(rows, split)
-        counts[filename] = _write_jsonl(out_dir / filename, records)
-
-    with open(raw_dir / "icon_dataset.csv", "r", encoding="utf-8", newline="") as handle:
-        icon_rows = list(csv.DictReader(handle))
-    icon_records = parse_icon_rows(icon_rows)
-    for split in ("train", "val", "test"):
-        filename = f"icon_{split}.jsonl"
-        records = [rec for rec in icon_records if rec["split"] == split]
         counts[filename] = _write_jsonl(out_dir / filename, records)
 
     probe_records = load_probe_records(args.probes)

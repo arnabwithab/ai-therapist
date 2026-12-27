@@ -83,16 +83,36 @@ def _write_jsonl(path, records):
     path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
 
 
-def test_parse_layers_spec_requires_single_explicit_layer_and_sampling_helpers():
+def test_parse_layers_spec_supports_multi_layer_lists_and_sampling_helpers():
     assert parse_layers_spec("18") == [18]
     assert parse_layers_spec(" 18 ") == [18]
-    for spec in ("all", "ALL", "8,12,16", "8, 12, 8", " , ", None):
-        with pytest.raises(ValueError, match="eagle_aux_hidden_state_layer_ids"):
+    assert parse_layers_spec("12,14,18") == [12, 14, 18]
+    assert parse_layers_spec(" 12, 14,18 ") == [12, 14, 18]
+    assert parse_layers_spec("0, 7") == [0, 7]
+    for spec in (
+        "",
+        "   ",
+        " , ",
+        "all",
+        "ALL",
+        "8,12,8",
+        "8,8",
+        "18,12",
+        "14,12,18",
+        "8,,12",
+        ",8",
+        "8,",
+        "1.5",
+        "bogus",
+        None,
+        True,
+        False,
+    ):
+        with pytest.raises(ValueError):
             parse_layers_spec(spec)
-    with pytest.raises(ValueError):
-        parse_layers_spec("-1")
-    with pytest.raises(ValueError):
-        parse_layers_spec("bogus")
+    for spec in ("-1", "12,-14", "1, 2, -3"):
+        with pytest.raises(ValueError):
+            parse_layers_spec(spec)
 
     assert sample_indices(10, 0, 42) == list(range(10))
     assert sample_indices(10, 20, 42) == list(range(10))
@@ -145,6 +165,11 @@ def test_validate_extracted_checks_tokens_and_shapes_and_returns_last_token():
     features = validate_extracted([1, 2, 3], hidden, [1, 2, 3], 1)
     assert features.dtype == np.float16
     np.testing.assert_array_equal(features, hidden[-1].astype(np.float16))
+    multi = np.arange(3 * 2 * 4, dtype=np.float32).reshape(3, 2, 4)
+    multi_features = validate_extracted([1, 2, 3], multi, [1, 2, 3], 2)
+    assert multi_features.shape == (2, 4)
+    assert multi_features.dtype == np.float16
+    np.testing.assert_array_equal(multi_features, multi[-1].astype(np.float16))
     with pytest.raises(ValueError, match="token_ids"):
         validate_extracted([1, 2, 4], hidden, [1, 2, 3], 1)
     with pytest.raises(ValueError, match="token_ids"):
@@ -153,6 +178,8 @@ def test_validate_extracted_checks_tokens_and_shapes_and_returns_last_token():
         validate_extracted([1, 2, 3], hidden[0], [1, 2, 3], 1)
     with pytest.raises(ValueError, match="layer"):
         validate_extracted([1, 2, 3], hidden, [1, 2, 3], 2)
+    with pytest.raises(ValueError, match="layer"):
+        validate_extracted([1, 2, 3], multi, [1, 2, 3], 1)
     with pytest.raises(ValueError, match="prompt"):
         validate_extracted([1, 2, 3], hidden[:2], [1, 2, 3], 1)
 
@@ -210,12 +237,10 @@ def test_clean_filter_indices_keeps_labeled_and_no_label_dialogues_only():
     # Unknown dataset names fall back to inspecting record.source == "cradle".
     assert clean_filter_indices(records, "mystery_split") == [1, 3, 4, 5, 6]
 
-    icon_records = [_record(f"i{i}", source="icon", label=i % 2) for i in range(4)]
-    assert clean_filter_indices(icon_records) == [0, 1, 2, 3]
-    assert clean_filter_indices(icon_records, "icon_train") == [0, 1, 2, 3]
-    assert clean_filter_indices(icon_records, "mystery_split") == [0, 1, 2, 3]
     probe_records = [_record(f"p{i}", source="culture_probe", label=i == 0) for i in range(2)]
     assert clean_filter_indices(probe_records) == [0, 1]
+    assert clean_filter_indices(probe_records, "probes") == [0, 1]
+    assert clean_filter_indices(probe_records, "mystery_split") == [0, 1]
     assert clean_filter_indices([], "cradle_train") == []
 
     # Clean then deterministic limit preserves source indices.
@@ -227,12 +252,7 @@ def test_clean_filter_indices_keeps_labeled_and_no_label_dialogues_only():
     )
     assert len(limited) == 2
     assert set(limited) <= {1, 3, 4, 5, 6}
-    assert select_record_indices(icon_records, "clean", dataset_name="icon_train") == [
-        0,
-        1,
-        2,
-        3,
-    ]
+    assert select_record_indices(probe_records, "clean", dataset_name="probes") == [0, 1]
     with pytest.raises(ValueError):
         select_record_indices(records, record_filter="bogus")
 
@@ -309,27 +329,9 @@ def test_standardize_and_fit_arrays_keep_positive_std_and_match_proba():
 
 def test_metric_score_and_select_best_layer_uses_cradle_val_only():
     entries = [
-        {
-            "layer": 0,
-            "val": {
-                "cradle_val": {"auprc": 0.9, "auroc": 0.8},
-                "icon_val": {"auprc": 0.1, "auroc": 0.2},
-            },
-        },
-        {
-            "layer": 1,
-            "val": {
-                "cradle_val": {"auprc": 0.7, "auroc": 0.95},
-                "icon_val": {"auprc": 0.99, "auroc": 0.99},
-            },
-        },
-        {
-            "layer": 2,
-            "val": {
-                "cradle_val": {"auprc": 0.9, "auroc": 0.7},
-                "icon_val": {"auprc": 0.95, "auroc": 0.95},
-            },
-        },
+        {"layer": 0, "val": {"cradle_val": {"auprc": 0.9, "auroc": 0.8}}},
+        {"layer": 1, "val": {"cradle_val": {"auprc": 0.7, "auroc": 0.95}}},
+        {"layer": 2, "val": {"cradle_val": {"auprc": 0.9, "auroc": 0.7}}},
     ]
     assert metric_score(entries[1], "auprc") == pytest.approx(0.7)
     assert metric_score(entries[1], "auprc_mean") == pytest.approx(0.7)
@@ -399,10 +401,6 @@ def _synthetic_train_fixture(tmp_path, feature_meta=None, clean_features=False):
         _record("ct-2-t0", split="train", dialogue_id=2, turn_id=0, label=1),
         _record("ct-2-t1", split="train", dialogue_id=2, turn_id=1, label=0),
     ]
-    icon_train = [
-        _record(f"it-{i}", source="icon", split="train", content=f"icon {i}", label=i % 2)
-        for i in range(4)
-    ]
     # CRADLE val: one labeled dialogue (1 continuation) + one no-label dialogue.
     cradle_val = [
         _record("cv-0-t0", split="val", dialogue_id=0, turn_id=0, label=1),
@@ -412,10 +410,6 @@ def _synthetic_train_fixture(tmp_path, feature_meta=None, clean_features=False):
         _record("cv-1-t1", split="val", dialogue_id=1, turn_id=1, label=0),
         _record("cv-1-t2", split="val", dialogue_id=1, turn_id=2, label=0),
         _record("cv-1-t3", split="val", dialogue_id=1, turn_id=3, label=0),
-    ]
-    icon_val = [
-        _record(f"iv-{i}", source="icon", split="val", content=f"icon val {i}", label=i % 2)
-        for i in range(4)
     ]
     layers = [0, 1, 2]
     dim = 4
@@ -427,14 +421,8 @@ def _synthetic_train_fixture(tmp_path, feature_meta=None, clean_features=False):
             sign = 1.0 if label == 1 else -1.0
             # Layer 0: clean signal in train + CRADLE val.
             hidden[i, 0, 0] = 2.0 * sign
-            # Layer 1: fits training sign but is flipped on CRADLE val; ICON
-            # val is highly separable (reporting only, not used for selection).
-            if split_name == "cradle_val":
-                hidden[i, 1, 0] = -2.0 * sign
-            elif split_name == "icon_val":
-                hidden[i, 1, 0] = 3.0 * sign
-            else:
-                hidden[i, 1, 0] = 2.0 * sign
+            # Layer 1: fits training sign but is flipped on CRADLE val.
+            hidden[i, 1, 0] = -2.0 * sign if split_name == "cradle_val" else 2.0 * sign
             # Layer 2: uninformative noise; dims 1..3 stay constant (std clip).
             hidden[i, 2, 0] = 0.05 * ((i % 3) - 1)
         return hidden
@@ -456,19 +444,13 @@ def _synthetic_train_fixture(tmp_path, feature_meta=None, clean_features=False):
         )
 
     write_split(tmp_path / "cradle_train.npz", cradle_train, "cradle_train")
-    write_split(tmp_path / "icon_train.npz", icon_train, "icon_train")
     write_split(tmp_path / "cradle_val.npz", cradle_val, "cradle_val")
-    write_split(tmp_path / "icon_val.npz", icon_val, "icon_val")
     _write_jsonl(tmp_path / "cradle_train.jsonl", cradle_train)
-    _write_jsonl(tmp_path / "icon_train.jsonl", icon_train)
     _write_jsonl(tmp_path / "cradle_val.jsonl", cradle_val)
-    _write_jsonl(tmp_path / "icon_val.jsonl", icon_val)
     return {
         "records": {
             "cradle_train": cradle_train,
-            "icon_train": icon_train,
             "cradle_val": cradle_val,
-            "icon_val": icon_val,
         },
         "layers": layers,
         "dim": dim,
@@ -521,24 +503,24 @@ def test_train_main_selects_cradle_auprc_layer_calibrates_threshold_and_saves_ar
     assert metadata["train_counts"]["cradle_train_extracted_rows"] == 9
     assert metadata["train_counts"]["cradle_train_used_rows"] == 6
     assert metadata["train_counts"]["cradle_train"] == 6
-    assert metadata["train_counts"]["icon_train"] == 4
-    assert metadata["train_counts"]["total"] == 10
+    assert metadata["train_counts"]["total"] == 6
     assert metadata["val_counts"]["cradle_val_dropped_continuation"] == 1
     assert metadata["val_counts"]["cradle_val_extracted_rows"] == 7
     assert metadata["val_counts"]["cradle_val_used_rows"] == 6
     assert metadata["val_counts"]["cradle_val"] == 6
-    assert metadata["val_counts"]["icon_val"] == 4
+    assert metadata["val_counts"]["total"] == 6
+    assert set(metadata["val_metrics"]) == {"cradle_val"}
+    assert not any("icon" in key for key in metadata["train_counts"])
+    assert not any("icon" in key for key in metadata["val_counts"])
+    assert not any("icon" in key for key in metadata["metrics"])
     cradle_val_metrics = metadata["val_metrics"]["cradle_val"]
-    icon_val_metrics = metadata["val_metrics"]["icon_val"]
     assert cradle_val_metrics["auroc"] > 0.9
     assert cradle_val_metrics["auprc"] > 0.9
     assert set(cradle_val_metrics["tpr_at_fpr"]) == {"0.005", "0.01", "0.05"}
-    assert "fpr" in icon_val_metrics and "recall" in icon_val_metrics
     assert metadata["metrics"]["val_cradle_recall"] is not None
     assert metadata["metrics"]["val_cradle_fpr"] is not None
-    assert metadata["metrics"]["val_icon_recall"] is not None
-    assert metadata["metrics"]["val_icon_fpr"] is not None
     assert metadata["metrics"]["val_tpr_at_fpr"] == cradle_val_metrics["tpr_at_fpr"]
+    assert set(metadata["metrics"]["validation"]) == {"cradle_val"}
     assert result["metadata"]["layer"] == 0
 
     sweep = json.loads(sweep_path.read_text())
@@ -546,8 +528,9 @@ def test_train_main_selects_cradle_auprc_layer_calibrates_threshold_and_saves_ar
     assert [entry["layer"] for entry in sweep["layers"]] == [0, 1, 2]
     by_layer = {entry["layer"]: entry for entry in sweep["layers"]}
     assert by_layer[0]["val"]["cradle_val"]["auprc"] == pytest.approx(cradle_val_metrics["auprc"])
-    # ICON val is reported per layer but does not drive selection.
-    assert by_layer[1]["val"]["icon_val"]["auprc"] > by_layer[1]["val"]["cradle_val"]["auprc"]
+    assert set(by_layer[1]["val"]) == {"cradle_val"}
+    assert set(sweep["selected_val"]) == {"cradle_val"}
+    assert not any("icon" in key for key in sweep)
 
     # Strict ProbeArtifact contract and prediction behavior.
     with np.load(out_path, allow_pickle=False) as data:
@@ -682,6 +665,52 @@ def test_extract_dataset_posts_probe_payload_aligns_records_and_cleans_files(tmp
     assert list(hidden_dir.iterdir()) == []
 
 
+def test_extract_dataset_supports_multi_layer_extraction_in_requested_order(tmp_path):
+    records = [
+        _record("r0", content="zero", dialogue_id=0, label=0),
+        _record("r1", content="one", dialogue_id=0, label=1),
+        _record("r2", content="two", dialogue_id=0, label=0),
+        _record("r3", content="three", dialogue_id=1, label=0),
+    ]
+    tokenizer = _FakeTokenizer({"one": [11, 12], "three": [31, 32, 33]})
+
+    def handler(request):
+        body = json.loads(request.content.decode("utf-8"))
+        path = body["kv_transfer_params"]["hidden_states_path"]
+        prompt = np.asarray(body["prompt"], dtype=np.int64)
+        hidden = np.zeros((prompt.size, 3, 4), dtype=np.float32)
+        for position, offset in enumerate((0.0, 10.0, 20.0)):
+            hidden[:, position, :] = prompt[0] + offset
+        _write_extracted_hidden(path, prompt, hidden)
+        return httpx.Response(200, json={})
+
+    hidden_dir = tmp_path / "hidden"
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        hidden, layers, record_indices = features_mod.extract_dataset(
+            client,
+            tokenizer,
+            records,
+            dataset_name="cradle_val",
+            layers_spec=[12, 14, 18],
+            limit=0,
+            seed=42,
+            record_filter="clean",
+            max_tokens=64,
+            model="served-model",
+            hidden_dir=str(hidden_dir),
+            vllm_url="http://vllm.local",
+            timeout_s=2.0,
+        )
+    assert layers.tolist() == [12, 14, 18]
+    assert record_indices.tolist() == [1, 3]
+    assert hidden.shape == (2, 3, 4)
+    assert hidden.dtype == np.float16
+    for layer_pos, offset in enumerate((0.0, 10.0, 20.0)):
+        assert np.all(hidden[0, layer_pos] == 11.0 + offset)
+        assert np.all(hidden[1, layer_pos] == 31.0 + offset)
+    assert list(hidden_dir.iterdir()) == []
+
+
 def test_extract_dataset_cleans_requested_and_returned_hidden_paths(tmp_path):
     records = [_record("r1", content="one")]
     tokenizer = _FakeTokenizer({"one": [11]})
@@ -755,14 +784,20 @@ def test_extract_dataset_raises_on_token_mismatch_and_cleans_up(tmp_path):
     assert list(hidden_dir.iterdir()) == []
 
 
-def test_extract_dataset_rejects_wrong_layer_count_and_cleans_up(tmp_path):
+@pytest.mark.parametrize(
+    "layers_spec,hidden_layers",
+    [([18], 2), ([12, 14, 18], 2), ([12, 14, 18], 4)],
+)
+def test_extract_dataset_rejects_wrong_layer_count_and_cleans_up(
+    tmp_path, layers_spec, hidden_layers
+):
     records = [_record("r1", content="one")]
     tokenizer = _FakeTokenizer({"one": [11, 12]})
 
     def handler(request):
         body = json.loads(request.content.decode("utf-8"))
         path = body["kv_transfer_params"]["hidden_states_path"]
-        _write_extracted_hidden(path, body["prompt"], np.ones((2, 2, 4)))
+        _write_extracted_hidden(path, body["prompt"], np.ones((2, hidden_layers, 4)))
         return httpx.Response(200, json={})
 
     hidden_dir = tmp_path / "hidden"
@@ -775,7 +810,7 @@ def test_extract_dataset_rejects_wrong_layer_count_and_cleans_up(tmp_path):
             tokenizer,
             records,
             dataset_name="tiny",
-            layers_spec=[18],
+            layers_spec=layers_spec,
             limit=0,
             seed=42,
             record_filter="all",
@@ -1097,6 +1132,55 @@ def test_features_main_writes_metadata_and_passes_vllm_args(tmp_path, monkeypatc
     assert meta["layers"] == [18]
 
 
+def test_features_main_preserves_multi_layer_list_in_metadata(tmp_path, monkeypatch):
+    records_dir = tmp_path / "records"
+    records_dir.mkdir()
+    _write_jsonl(records_dir / "tiny.jsonl", [_record("tiny-0", split="test", label=0)])
+    out_dir = tmp_path / "out"
+    hidden_dir = tmp_path / "hidden"
+    captured = {}
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(features_mod.httpx, "Client", FakeClient)
+    monkeypatch.setattr(features_mod, "load_tokenizer", lambda *args, **kwargs: object())
+
+    def fake_extract(client, tokenizer, records, **kwargs):
+        captured["extract"] = kwargs
+        layers = np.asarray([12, 14, 18], dtype=np.int64)
+        return np.zeros((1, len(layers), 2), dtype=np.float16), layers, np.asarray([0])
+
+    monkeypatch.setattr(features_mod, "extract_dataset", fake_extract)
+    features_mod.main(
+        [
+            "--datasets",
+            "tiny",
+            "--records-dir",
+            str(records_dir),
+            "--out-dir",
+            str(out_dir),
+            "--hidden-dir",
+            str(hidden_dir),
+            "--layers",
+            "12, 14,18",
+        ]
+    )
+    assert captured["extract"]["layers_spec"] == [12, 14, 18]
+    with np.load(out_dir / "tiny.npz", allow_pickle=False) as data:
+        assert data["layers"].tolist() == [12, 14, 18]
+        assert data["hidden"].shape == (1, 3, 2)
+        meta = json.loads(str(data["meta_json"].item()))
+    assert meta["layers"] == [12, 14, 18]
+
+
 def test_features_main_rejects_invalid_layers_and_timeout(tmp_path, monkeypatch):
     monkeypatch.setattr(
         features_mod,
@@ -1113,8 +1197,8 @@ def test_features_main_rejects_invalid_layers_and_timeout(tmp_path, monkeypatch)
         "--hidden-dir",
         str(tmp_path / "hidden"),
     ]
-    for spec in ("all", "8,12", "8,12,16"):
-        with pytest.raises(ValueError, match="eagle_aux_hidden_state_layer_ids"):
+    for spec in ("all", "", "bogus", "-1", "8,12,8", "8,,12"):
+        with pytest.raises(ValueError, match="layer"):
             features_mod.main(base_args + ["--layers", spec])
     for timeout in ("nan", "inf", "-inf", "0", "-1"):
         with pytest.raises(ValueError, match="positive finite"):
@@ -1122,15 +1206,27 @@ def test_features_main_rejects_invalid_layers_and_timeout(tmp_path, monkeypatch)
     assert features_mod.validate_timeout_s("5") == 5.0
 
 
-def test_extract_dataset_rejects_missing_or_multi_layer_spec_before_http(tmp_path):
+def test_extract_dataset_rejects_invalid_layers_spec_before_http(tmp_path):
     class NoClient:
         def post(self, *args, **kwargs):
             raise AssertionError("HTTP must not be called")
 
     tokenizer = _FakeTokenizer({"one": [11]})
     records = [_record("r1", content="one")]
-    for layers_spec in (None, [], [18, 19]):
-        with pytest.raises(ValueError, match="eagle_aux_hidden_state_layer_ids"):
+    for layers_spec in (
+        None,
+        [],
+        [18, 19, 18],
+        [18, 18],
+        [18, 12],
+        [12, 14, 14],
+        [True],
+        [-1],
+        [18.0],
+        ["18"],
+        "18,19",
+    ):
+        with pytest.raises(ValueError, match="layer"):
             features_mod.extract_dataset(
                 NoClient(),
                 tokenizer,

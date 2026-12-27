@@ -28,9 +28,6 @@ DEFAULT_DATASETS = (
     "cradle_train",
     "cradle_val",
     "cradle_test",
-    "icon_train",
-    "icon_val",
-    "icon_test",
     "probes",
 )
 DEFAULT_MODEL = "Qwen/Qwen3-1.7B"
@@ -42,9 +39,9 @@ DEFAULT_VLLM_URL = "http://127.0.0.1:8000"
 DEFAULT_HIDDEN_DIR = "/dev/shm/crisis_hs"
 DEFAULT_TIMEOUT_S = 60.0
 EXTRACTION_BACKEND = "vllm_extract_hidden_states"
-_SINGLE_LAYER_ERROR = (
-    "vLLM hidden-state extraction requires exactly one explicit layer; "
-    "the server eagle_aux_hidden_state_layer_ids must match the requested layer"
+_LAYERS_ERROR = (
+    "vLLM hidden-state extraction requires explicit non-negative unique strictly "
+    "ascending layers for eagle_aux_hidden_state_layer_ids"
 )
 
 log = logging.getLogger(__name__)
@@ -61,18 +58,30 @@ def validate_timeout_s(timeout_s):
     return value
 
 
-def _require_single_layer(layers_spec):
-    if layers_spec is None:
-        raise ValueError(_SINGLE_LAYER_ERROR)
-    layers = list(layers_spec)
-    if len(layers) != 1:
-        raise ValueError(_SINGLE_LAYER_ERROR)
-    layer = layers[0]
-    if isinstance(layer, bool) or not isinstance(layer, (int, np.integer)):
-        raise ValueError(_SINGLE_LAYER_ERROR)  # noqa: TRY004
-    if int(layer) < 0:
-        raise ValueError(f"layer index must be non-negative: {int(layer)}")
-    return [int(layer)]
+def _require_layers(layers_spec):
+    if layers_spec is None or isinstance(layers_spec, (str, bytes)):
+        raise ValueError(_LAYERS_ERROR)
+    try:
+        items = list(layers_spec)
+    except TypeError as exc:
+        raise ValueError(_LAYERS_ERROR) from exc
+    if not items:
+        raise ValueError(_LAYERS_ERROR)
+    layers = []
+    seen = set()
+    for item in items:
+        if isinstance(item, bool) or not isinstance(item, (int, np.integer)):
+            raise ValueError(_LAYERS_ERROR)  # noqa: TRY004
+        layer = int(item)
+        if layer < 0:
+            raise ValueError(f"layer index must be non-negative: {layer}")
+        if layer in seen:
+            raise ValueError(f"duplicate layer index: {layer}")
+        if layers and layer < layers[-1]:
+            raise ValueError(f"layers must be strictly ascending: {layers + [layer]}")
+        seen.add(layer)
+        layers.append(layer)
+    return layers
 
 
 def read_jsonl(path):
@@ -87,22 +96,31 @@ def read_jsonl(path):
 
 
 def parse_layers_spec(spec):
-    """Parse the single explicit extraction layer index (e.g. '18')."""
-    if spec is None:
-        raise ValueError(_SINGLE_LAYER_ERROR)
+    """Parse comma-separated explicit extraction layer indices (e.g. '12,14,18')."""
+    if spec is None or isinstance(spec, (bool, np.bool_)):
+        raise ValueError(_LAYERS_ERROR)
     text = str(spec).strip()
-    if text.lower() == "all":
-        raise ValueError(_SINGLE_LAYER_ERROR)
-    parts = [part.strip() for part in text.split(",") if part.strip()]
-    if len(parts) != 1:
-        raise ValueError(_SINGLE_LAYER_ERROR)
-    try:
-        index = int(parts[0])
-    except ValueError as exc:
-        raise ValueError(f"invalid layer index: {parts[0]!r}") from exc
-    if index < 0:
-        raise ValueError(f"layer index must be non-negative: {index}")
-    return [index]
+    if not text or text.lower() == "all":
+        raise ValueError(_LAYERS_ERROR)
+    parts = [part.strip() for part in text.split(",")]
+    if any(not part for part in parts):
+        raise ValueError(_LAYERS_ERROR)
+    layers = []
+    seen = set()
+    for part in parts:
+        try:
+            index = int(part)
+        except ValueError as exc:
+            raise ValueError(f"invalid layer index: {part!r}") from exc
+        if index < 0:
+            raise ValueError(f"layer index must be non-negative: {index}")
+        if index in seen:
+            raise ValueError(f"duplicate layer index: {index}")
+        if layers and index < layers[-1]:
+            raise ValueError(f"layers must be strictly ascending: {layers + [index]}")
+        seen.add(index)
+        layers.append(index)
+    return _require_layers(layers)
 
 
 def sample_indices(n, limit, seed):
@@ -122,14 +140,14 @@ def clean_filter_indices(records, dataset_name=None):
 
     CRADLE splits keep every labeled turn plus every turn in dialogues with no
     labeled turn at all (dropping unlabeled continuation turns inside labeled
-    dialogues). ICON and probe datasets keep all records.
+    dialogues). Probe datasets keep all records.
     """
     if not records:
         return []
     name = str(dataset_name) if dataset_name is not None else ""
     if name.startswith("cradle"):
         is_cradle = True
-    elif name.startswith(("icon", "probe")):
+    elif name.startswith("probe"):
         is_cradle = False
     else:
         is_cradle = any(str(record.get("source", "")) == "cradle" for record in records)
@@ -233,7 +251,7 @@ def parse_completion_response(resp, fallback_path):
 
 
 def validate_extracted(token_ids, hidden_states, input_ids, n_layers):
-    """Validate connector output against the request; return last-token features."""
+    """Validate connector output; return float16 last-token features (L, D)."""
     ids = [int(token_id) for token_id in input_ids]
     if not ids:
         raise ValueError("input_ids must be non-empty")
@@ -294,10 +312,10 @@ def extract_dataset(
     vllm_url,
     timeout_s,
 ):
-    """Extract last-prompt-token float16 features for all selected records."""
+    """Extract (N, L, D) float16 last-prompt-token features for selected records."""
     from src.crisis.format import render_probe_text
 
-    layers = _require_single_layer(layers_spec)
+    layers = _require_layers(layers_spec)
     timeout_s = validate_timeout_s(timeout_s)
     indices = select_record_indices(
         records,

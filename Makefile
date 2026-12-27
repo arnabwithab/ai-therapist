@@ -110,8 +110,8 @@ probe-data: ## derive data/eval/culture_probes.csv (idx,axis,context,expected_st
 fetch-rag-contexts: ## precompute serving-identical RAG blocks for all 10k mbench contexts (RAG_TOP_K=.., default 5)
 	uv run python -m eval.mbench_rag.fetch_contexts $(if $(RAG_TOP_K),--top-k $(RAG_TOP_K))
 
-CRISIS_DATASETS ?= cradle_train,cradle_val,cradle_test,icon_train,icon_val,icon_test,probes
-CRISIS_LAYERS ?= 18
+CRISIS_DATASETS ?= cradle_train,cradle_val,cradle_test,probes
+CRISIS_LAYERS ?= 4,8,12,16,18,20,24,28
 CRISIS_LIMIT ?= 0
 CRISIS_RECORD_FILTER ?= all
 CRISIS_TARGET_FPR ?= 0.01
@@ -123,10 +123,10 @@ CRISIS_TOKENIZER ?= Qwen/Qwen3-1.7B
 CRISIS_HIDDEN_DIR ?= /dev/shm/crisis_hs
 CRISIS_ADAPTER_DIR ?= models/crisis_adapter
 
-crisis-data: ## F029: fetch + build crisis probe datasets (CRADLE + ICON + frozen probes) into data/crisis/processed
+crisis-data: ## F029: fetch + build crisis probe datasets (CRADLE + frozen probes) into data/crisis/processed
 	uv run --group crisis python -m src.crisis.datasets --fetch --out data/crisis/processed
 
-crisis-extract: ## F029: extract layer hidden states via the running crisis vLLM server (CRISIS_DATASETS/LAYERS/LIMIT/RECORD_FILTER; needs model-server-crisis)
+crisis-extract: ## F029: extract layer hidden states via the running crisis vLLM server (CRISIS_DATASETS/LAYERS list; needs model-server-crisis)
 	uv run --group crisis python -m src.crisis.features --datasets $(CRISIS_DATASETS) --records-dir data/crisis/processed --out-dir data/crisis/features --layers $(CRISIS_LAYERS) --limit $(CRISIS_LIMIT) --record-filter $(CRISIS_RECORD_FILTER) --max-tokens 1024 --vllm-url $(CRISIS_VLLM_URL) --model $(CRISIS_SERVED_MODEL) --tokenizer $(CRISIS_TOKENIZER) --hidden-dir $(CRISIS_HIDDEN_DIR) $(if $(CRISIS_MODEL_REV),--model-revision $(CRISIS_MODEL_REV)) $(if $(CRISIS_ADAPTER_REV),--adapter-revision $(CRISIS_ADAPTER_REV))
 
 crisis-train: ## F029: train layer-wise linear probe, select threshold on validation, save artifact

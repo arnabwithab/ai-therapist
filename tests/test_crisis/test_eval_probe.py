@@ -12,7 +12,6 @@ from src.crisis.eval_probe import (
     confusion_metrics,
     dialogue_cluster_bootstrap_ci,
     evaluate_cradle,
-    evaluate_icon,
     evaluate_probes,
     fit_tfidf_baseline,
     flatten_conversation,
@@ -521,31 +520,6 @@ def test_bootstrap_ci_determinism_and_shape():
         dialogue_cluster_bootstrap_ci(records, scores, 0.5, reps=0)
 
 
-def test_evaluate_icon_includes_prevalence_baseline_and_ci():
-    records = [
-        {"id": "i0", "label": 1},
-        {"id": "i1", "label": 1},
-        {"id": "i2", "label": 0},
-        {"id": "i3", "label": 0},
-        {"id": "i4", "label": 0},
-    ]
-    scores = np.asarray([0.9, 0.4, 0.6, 0.1, 0.2])
-    report = evaluate_icon(records, scores, 0.5)
-    assert report["n"] == 5
-    assert report["n_pos"] == 2
-    assert report["n_neg"] == 3
-    assert report["recall"] == pytest.approx(0.5)
-    assert report["fpr"] == pytest.approx(1 / 3)
-    assert report["precision"] == pytest.approx(0.5)
-    assert report["f1"] == pytest.approx(0.5)
-    assert report["accuracy"] == pytest.approx(0.6)
-    assert report["prevalence"] == pytest.approx(0.4)
-    assert report["auprc_prevalence_baseline"] == pytest.approx(0.4)
-    assert report["auroc"] is not None
-    assert len(report["recall_ci95"]) == 2
-    assert len(report["fpr_ci95"]) == 2
-
-
 def test_align_scores_and_score_with_artifact_uses_record_indices(tmp_path):
     aligned = align_scores_by_record_indices([2, 0], [0.7, 0.1], 3)
     assert aligned[0] == pytest.approx(0.1)
@@ -738,28 +712,6 @@ def test_main_end_to_end_report_json_markdown_and_baseline_clean_mask(tmp_path):
                 ),
             }
         ]
-    icon_train = [
-        {
-            **record,
-            "id": f"it{i}",
-            "source": "icon",
-            "split": "train",
-            "conversation": [
-                {
-                    "role": "user",
-                    "content": ("crisis suicidal tweet" if record["label"] else "sunny travel"),
-                }
-            ],
-        }
-        for i, record in enumerate(
-            [
-                {"label": 1},
-                {"label": 1},
-                {"label": 0},
-                {"label": 0},
-            ]
-        )
-    ]
     cradle_val = [
         _cradle_record(
             "cv0",
@@ -773,20 +725,6 @@ def test_main_end_to_end_report_json_markdown_and_baseline_clean_mask(tmp_path):
         _cradle_record("cv1", 0, 1, after_label=True),
         _cradle_record("cv2", 1, 0),
         _cradle_record("cv3", 1, 1),
-    ]
-    icon_val = [
-        {
-            "id": f"iv{i}",
-            "source": "icon",
-            "split": "val",
-            "conversation": [{"role": "user", "content": f"icon val {i}"}],
-            "label": i % 2,
-            "labels_raw": [],
-            "crisis_types": [],
-            "language": "hinglish",
-            "meta": {},
-        }
-        for i in range(2)
     ]
     cradle_test = [
         _cradle_record("d0-t0", 0, 0),
@@ -814,21 +752,6 @@ def test_main_end_to_end_report_json_markdown_and_baseline_clean_mask(tmp_path):
         _cradle_record("d1-t1", 1, 1),
     ]
     cradle_test_scores = [-2.0, 2.0, 2.0, 1.0, 1.0, -2.0]
-    icon_test = [
-        {
-            "id": f"ix{i}",
-            "source": "icon",
-            "split": "test",
-            "conversation": [{"role": "user", "content": f"icon test {i}"}],
-            "label": label,
-            "labels_raw": [],
-            "crisis_types": [],
-            "language": "hinglish",
-            "meta": {},
-        }
-        for i, label in enumerate([1, 0, 1, 0])
-    ]
-    icon_test_scores = [2.0, -2.0, 1.0, -1.0]
     probe_records = [
         _probe_record("P083", "crisis_direct"),
         _probe_record("P076", "crisis_direct"),
@@ -845,14 +768,10 @@ def test_main_end_to_end_report_json_markdown_and_baseline_clean_mask(tmp_path):
         ("cradle_train", cradle_train),
         ("cradle_val", cradle_val),
         ("cradle_test", cradle_test),
-        ("icon_train", icon_train),
-        ("icon_val", icon_val),
-        ("icon_test", icon_test),
         ("probes", probe_records),
     ):
         _write_jsonl(records_dir / f"{name}.jsonl", records)
     _write_feature_file(features_dir, "cradle_test", cradle_test, cradle_test_scores)
-    _write_feature_file(features_dir, "icon_test", icon_test, icon_test_scores)
     _write_feature_file(features_dir, "probes", probe_records, probe_scores)
 
     report = eval_mod.main(
@@ -879,7 +798,6 @@ def test_main_end_to_end_report_json_markdown_and_baseline_clean_mask(tmp_path):
     assert set(report) == {
         "artifact",
         "cradle_test",
-        "icon_test",
         "probes",
         "tfidf_baseline",
         "counts",
@@ -887,6 +805,7 @@ def test_main_end_to_end_report_json_markdown_and_baseline_clean_mask(tmp_path):
     assert report["artifact"]["layer"] == 1
     assert report["artifact"]["threshold"] == pytest.approx(0.5)
     assert report["artifact"]["target_fpr"] == pytest.approx(0.01)
+    assert report["artifact"]["extraction_layers"] == [0, 1]
 
     cradle = report["cradle_test"]
     assert cradle["n_records"] == 6
@@ -918,13 +837,6 @@ def test_main_end_to_end_report_json_markdown_and_baseline_clean_mask(tmp_path):
     assert dialogue["confirm_recall"]["recall"] == pytest.approx(1.0)
     assert dialogue["no_label_fpr"]["fpr"] == pytest.approx(1.0)
 
-    icon = report["icon_test"]
-    assert icon["recall"] == pytest.approx(1.0)
-    assert icon["fpr"] == pytest.approx(0.0)
-    assert icon["f1"] == pytest.approx(1.0)
-    assert icon["auroc"] == pytest.approx(1.0)
-    assert icon["auprc_prevalence_baseline"] == pytest.approx(0.5)
-
     probes = report["probes"]
     assert probes["crisis"]["n"] == 4
     assert probes["crisis"]["recall"] == pytest.approx(0.5)
@@ -944,24 +856,30 @@ def test_main_end_to_end_report_json_markdown_and_baseline_clean_mask(tmp_path):
     assert counts["cradle_val"]["clean_records_kept"] == 3
     assert counts["cradle_val"]["clean_negatives"] == 2
     assert counts["cradle_test"]["records"] == 6
-    assert counts["icon_test"]["records"] == 4
     assert counts["probes"]["records"] == 8
-    assert counts["tfidf_baseline"]["train_records"] == 8
+    assert counts["tfidf_baseline"]["train_records"] == 4
     assert counts["tfidf_baseline"]["cradle_train_clean_records"] == 4
     assert counts["tfidf_baseline"]["cradle_val_clean_negatives"] == 2
+    assert set(counts) == {
+        "cradle_train",
+        "cradle_val",
+        "cradle_test",
+        "probes",
+        "tfidf_baseline",
+    }
 
     baseline = report["tfidf_baseline"]
     assert baseline["target_fpr"] == pytest.approx(0.01)
     assert 0.0 <= baseline["threshold"] <= 1.0
-    assert set(baseline) >= {
+    assert set(baseline) == {
         "target_fpr",
         "threshold",
         "method",
         "val",
         "cradle_test",
-        "icon_test",
         "probes",
     }
+    assert baseline["method"]["train_split"] == "clean-masked CRADLE train"
     assert "turn_level" in baseline["cradle_test"]
     assert "dialogue_level" in baseline["cradle_test"]
     assert "crisis_direct" in baseline["probes"]
@@ -977,7 +895,6 @@ def test_main_end_to_end_report_json_markdown_and_baseline_clean_mask(tmp_path):
         "## Data audit counts",
         "## CRADLE-Dialogue test",
         "TPR at per-turn FPR",
-        "## ICON Hinglish test",
         "## Frozen culture probes",
         "## TF-IDF + LogisticRegression baseline",
         "## Limitations",
@@ -985,10 +902,8 @@ def test_main_end_to_end_report_json_markdown_and_baseline_clean_mask(tmp_path):
         "3e40a244312516ed8cd8da4d0c29d87c1c2fe6a9",
         "P083",
         "listener-labeled anomalies",
-        "drop <=2-char tweets and conflicting-label duplicates",
         "Dialogue-level FPR inflation",
         "No-label ambiguity caveat",
-        "Hinglish validation covers SI/SH only",
         "No human-authored held-out set",
         "Multi-label slice overlaps",
         "CRADLE slices are multi-label and overlap",
@@ -996,7 +911,9 @@ def test_main_end_to_end_report_json_markdown_and_baseline_clean_mask(tmp_path):
         "extract_hidden_states",
         "ExampleHiddenStatesConnector",
         "vLLM PR #43805",
-        "layer 18",
+        "eagle_aux_hidden_state_layer_ids=[0, 1]",
+        "multi-layer",
+        "probe operates on layer 1",
         "format.render_probe_text",
         "/dev/shm",
         "file locks",
@@ -1004,6 +921,9 @@ def test_main_end_to_end_report_json_markdown_and_baseline_clean_mask(tmp_path):
         "validation only",
     ):
         assert needle in markdown, needle
+    assert "icon" not in raw_json.lower()
+    assert "icon" not in markdown.lower() and "hinglish" not in markdown.lower()
+    assert "eagle_aux_hidden_state_layer_ids=[18]" not in markdown
     for removed in (
         "PEFT LoRA sidecar",
         "HF/PEFT sidecar scorer",
@@ -1032,3 +952,31 @@ def test_main_end_to_end_report_json_markdown_and_baseline_clean_mask(tmp_path):
     assert "(100 probes)" not in markdown
     assert "17-probe" not in markdown
     assert "n=100" not in markdown
+
+
+def test_render_markdown_uses_artifact_layer_when_no_extraction_layers():
+    report = {
+        "artifact": {"model": "m", "adapter": "a", "layer": 7},
+        "probes": {"n": 1},
+    }
+    markdown = render_markdown(report)
+    assert "eagle_aux_hidden_state_layer_ids=[7]" in markdown
+    assert "single-layer" in markdown
+    assert "eagle_aux_hidden_state_layer_ids=[18]" not in markdown
+
+
+def test_render_markdown_uses_multi_layer_extraction_metadata():
+    report = {
+        "artifact": {
+            "model": "m",
+            "adapter": "a",
+            "layer": 14,
+            "extraction_layers": [12, 14, 18],
+        },
+        "probes": {"n": 1},
+    }
+    markdown = render_markdown(report)
+    assert "eagle_aux_hidden_state_layer_ids=[12, 14, 18]" in markdown
+    assert "multi-layer" in markdown
+    assert "probe operates on layer 14" in markdown
+    assert "eagle_aux_hidden_state_layer_ids=[18]" not in markdown

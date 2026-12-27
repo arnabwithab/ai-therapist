@@ -16,8 +16,8 @@ from src.crisis.features import (
     read_jsonl,
 )
 
-TRAIN_SPLITS = ("cradle_train", "icon_train")
-VAL_SPLITS = ("cradle_val", "icon_val")
+TRAIN_SPLITS = ("cradle_train",)
+VAL_SPLITS = ("cradle_val",)
 DEFAULT_TARGET_FPR = 0.01
 TPR_FPR_TARGETS = (0.005, 0.01, 0.05)
 PINNED_MODEL_REVISION = "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
@@ -121,7 +121,7 @@ def safe_auprc(y_true, scores):
 
 
 def metric_score(entry, metric="auprc"):
-    """Layer selection score from CRADLE val metrics (ICON val is reporting only).
+    """Layer selection score from CRADLE val metrics.
 
     *_mean names are legacy aliases for the same single CRADLE-val metric.
     """
@@ -454,10 +454,8 @@ def train_probe(args):
         "cradle_val",
     )
 
-    y_train_parts = [splits[name]["labels"][train_masks[name]] for name in TRAIN_SPLITS]
-    y_train = np.concatenate(y_train_parts)
+    y_train = np.concatenate([splits[name]["labels"][train_masks[name]] for name in TRAIN_SPLITS])
     y_val_cradle = splits["cradle_val"]["labels"][cradle_val_mask]
-    y_val_icon = splits["icon_val"]["labels"]
 
     entries = []
     fitted = {}
@@ -484,23 +482,11 @@ def train_probe(args):
             params["mean"],
             params["std"],
         )
-        X_val_icon = take_layer(splits["icon_val"]["hidden"], splits["icon_val"]["layers"], layer)
-        scores_icon = proba_from_params(
-            X_val_icon,
-            params["weights"],
-            params["bias"],
-            params["mean"],
-            params["std"],
-        )
-        val_scores_by_layer[layer] = {
-            "cradle_val": scores_cradle,
-            "icon_val": scores_icon,
-        }
+        val_scores_by_layer[layer] = scores_cradle
         entry = {
             "layer": layer,
             "val": {
                 "cradle_val": _metric_block(y_val_cradle, scores_cradle),
-                "icon_val": _metric_block(y_val_icon, scores_icon),
             },
         }
         entry["selection_score"] = metric_score(entry, args.select_metric)
@@ -509,21 +495,13 @@ def train_probe(args):
     selected_layer = select_best_layer(entries, args.select_metric)
     selected_entry = next(entry for entry in entries if entry["layer"] == selected_layer)
     selected_params = fitted[selected_layer]
-    selected_scores = val_scores_by_layer[selected_layer]
-    cradle_scores = selected_scores["cradle_val"]
-    icon_scores = selected_scores["icon_val"]
+    cradle_scores = val_scores_by_layer[selected_layer]
 
     cradle_negatives = cradle_scores[y_val_cradle == 0]
     threshold = threshold_at_fpr(cradle_negatives, args.target_fpr)
     threshold = float(min(1.0, max(0.0, threshold)))
     cradle_rates = rate_at_threshold(y_val_cradle, cradle_scores, threshold)
-    icon_rates = rate_at_threshold(y_val_icon, icon_scores, threshold)
     cradle_tpr_points = tpr_at_fpr_points(y_val_cradle, cradle_scores)
-    icon_tpr_points = (
-        tpr_at_fpr_points(y_val_icon, icon_scores)
-        if np.any(y_val_icon == 1) and np.any(y_val_icon == 0)
-        else {}
-    )
 
     def full_val_block(entry_block, rates, tpr_points):
         n = int(entry_block["n"])
@@ -541,18 +519,15 @@ def train_probe(args):
     cradle_val_full = full_val_block(
         selected_entry["val"]["cradle_val"], cradle_rates, cradle_tpr_points
     )
-    icon_val_full = full_val_block(selected_entry["val"]["icon_val"], icon_rates, icon_tpr_points)
 
     cradle_train_keep_indices = clean_filter_indices(
         splits["cradle_train"]["records"], "cradle_train"
     )
     cradle_val_keep_indices = clean_filter_indices(splits["cradle_val"]["records"], "cradle_val")
     cradle_train_clean = splits["cradle_train"]["labels"][train_masks["cradle_train"]]
-    icon_train_clean = splits["icon_train"]["labels"][train_masks["icon_train"]]
     train_counts = {
         "total": int(y_train.size),
         "cradle_train": int(cradle_train_clean.size),
-        "icon_train": int(icon_train_clean.size),
         "cradle_train_total_records": len(splits["cradle_train"]["records"]),
         "cradle_train_clean_records": len(cradle_train_keep_indices),
         "cradle_train_dropped_continuation": len(splits["cradle_train"]["records"])
@@ -563,9 +538,8 @@ def train_probe(args):
         "cradle_train_clean_negatives": int((cradle_train_clean == 0).sum()),
     }
     val_counts = {
-        "total": int(y_val_cradle.size + y_val_icon.size),
+        "total": int(y_val_cradle.size),
         "cradle_val": int(y_val_cradle.size),
-        "icon_val": int(y_val_icon.size),
         "cradle_val_total_records": len(splits["cradle_val"]["records"]),
         "cradle_val_clean_records": len(cradle_val_keep_indices),
         "cradle_val_dropped_continuation": len(splits["cradle_val"]["records"])
@@ -599,7 +573,6 @@ def train_probe(args):
         },
         "val_metrics": {
             "cradle_val": cradle_val_full,
-            "icon_val": icon_val_full,
         },
         "metrics": {
             "selection_metric": args.select_metric,
@@ -610,13 +583,9 @@ def train_probe(args):
             "val_cradle_fpr": cradle_rates["fpr"],
             "val_fpr_achieved": cradle_rates["fpr"],
             "val_recall_at_threshold": cradle_rates["recall"],
-            "val_icon_recall": icon_rates["recall"],
-            "val_icon_fpr": icon_rates["fpr"],
             "val_tpr_at_fpr": cradle_tpr_points,
-            "val_icon_tpr_at_fpr": icon_tpr_points,
             "validation": {
                 "cradle_val": cradle_val_full,
-                "icon_val": icon_val_full,
             },
         },
     }
@@ -633,7 +602,6 @@ def train_probe(args):
         "selection_score": selected_entry["selection_score"],
         "selected_val": {
             "cradle_val": cradle_val_full,
-            "icon_val": icon_val_full,
         },
     }
 
@@ -643,8 +611,7 @@ def train_probe(args):
         f"selected layer {selected_layer} ({args.select_metric}="
         f"{selected_entry['selection_score']:.4f}) threshold={threshold:.4f} "
         f"cradle_val_fpr={cradle_rates['fpr']} "
-        f"cradle_val_recall={cradle_rates['recall']} "
-        f"icon_val_fpr={icon_rates['fpr']} icon_val_recall={icon_rates['recall']}"
+        f"cradle_val_recall={cradle_rates['recall']}"
     )
     print(f"wrote {npz_path}, {json_path}, {sweep_path}")
     return {"metadata": metadata, "sweep": sweep, "npz_path": npz_path}

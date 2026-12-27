@@ -20,7 +20,7 @@ from src.crisis.train import (
     tpr_at_fpr_points,
 )
 
-HELDOUT_DATASETS = ("cradle_test", "icon_test", "probes")
+HELDOUT_DATASETS = ("cradle_test", "probes")
 Z_95 = 1.959963984540054
 TPR_FPR_TARGETS = (0.005, 0.01, 0.05)
 BOOTSTRAP_SEED = 42
@@ -572,16 +572,6 @@ def evaluate_cradle(
     }
 
 
-def evaluate_icon(records, scores, threshold):
-    """ICON test metrics at the locked threshold."""
-    labels = [1 if int(record.get("label", 0)) else 0 for record in records]
-    metrics = confusion_metrics(labels, scores, threshold)
-    prevalence = float(metrics["n_pos"] / metrics["n"]) if metrics["n"] else None
-    metrics["prevalence"] = prevalence
-    metrics["auprc_prevalence_baseline"] = prevalence
-    return metrics
-
-
 def _probe_axis(record):
     axis = _meta(record).get("axis")
     if axis:
@@ -735,6 +725,85 @@ def align_scores_by_record_indices(record_indices, scores, n_records):
     return aligned
 
 
+def _normalize_layers(layers):
+    if isinstance(layers, np.ndarray):
+        items = layers.reshape(-1).tolist()
+    elif isinstance(layers, (list, tuple)):
+        items = list(layers)
+    else:
+        return None
+    values = []
+    seen = set()
+    for layer in items:
+        if isinstance(layer, bool) or not isinstance(layer, (int, np.integer)):
+            return None
+        value = int(layer)
+        if value < 0 or value in seen:
+            return None
+        seen.add(value)
+        values.append(value)
+    return values or None
+
+
+def _artifact_extraction_layers(artifact):
+    for key in ("extraction_layers", "layers"):
+        layers = _normalize_layers(artifact.get(key))
+        if layers:
+            return layers
+    selection = artifact.get("selection")
+    if isinstance(selection, dict):
+        layers = _normalize_layers(selection.get("layers_evaluated"))
+        if layers:
+            return layers
+    layer = artifact.get("layer")
+    if isinstance(layer, (int, np.integer)) and not isinstance(layer, bool):
+        value = int(layer)
+        if value >= 0:
+            return [value]
+    return []
+
+
+def _feature_file_layers(path):
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            if "meta_json" in data.files:
+                raw = data["meta_json"]
+                if isinstance(raw, np.ndarray):
+                    raw = raw.reshape(-1)[0] if raw.size else None
+                if raw is not None:
+                    meta = json.loads(str(raw))
+                    if isinstance(meta, dict):
+                        layers = _normalize_layers(meta.get("layers"))
+                        if layers:
+                            return layers
+            if "layers" in data.files:
+                return _normalize_layers(data["layers"])
+    except (OSError, TypeError, ValueError):
+        return None
+    return None
+
+
+def _resolve_extraction_layers(artifact_meta, features_dir, dataset_names, artifact_layer):
+    for key in ("extraction_layers", "layers"):
+        layers = _normalize_layers(artifact_meta.get(key))
+        if layers:
+            return layers
+    for name in dataset_names:
+        layers = _feature_file_layers(Path(features_dir) / f"{name}.npz")
+        if layers:
+            return layers
+    selection = artifact_meta.get("selection")
+    if isinstance(selection, dict):
+        layers = _normalize_layers(selection.get("layers_evaluated"))
+        if layers:
+            return layers
+    if isinstance(artifact_layer, (int, np.integer)) and not isinstance(artifact_layer, bool):
+        value = int(artifact_layer)
+        if value >= 0:
+            return [value]
+    return []
+
+
 def score_with_artifact(artifact, features_dir, dataset_name, records):
     """Score records with hidden states aligned through npz record_indices."""
     features_path = Path(features_dir) / f"{dataset_name}.npz"
@@ -806,7 +875,6 @@ def render_markdown(report):
     """Render the report dict as the human-readable markdown report."""
     artifact = report.get("artifact", {})
     cradle = report.get("cradle_test", {})
-    icon = report.get("icon_test", {})
     probes = report.get("probes", {})
     baseline = report.get("tfidf_baseline", {})
     counts = report.get("counts", {})
@@ -850,25 +918,29 @@ def render_markdown(report):
         "directly to the vLLM `/v1/completions` endpoint, separate from the "
         "RAG/profile/OARS serving prompt."
     )
+    extraction_layers = _artifact_extraction_layers(artifact)
+    layers_text = json.dumps(extraction_layers) if extraction_layers else "n/a"
+    layer_mode = "multi-layer" if len(extraction_layers) > 1 else "single-layer"
     add(
         "- Serving-identical extraction: hidden-state features are extracted from the same "
         "frozen base + DPO LoRA serving path with vLLM 0.24.0 `extract_hidden_states` "
         "speculative decoding (`num_speculative_tokens=1`, "
-        "`eagle_aux_hidden_state_layer_ids=[18]`) and the "
-        "`ExampleHiddenStatesConnector`. The layer 18 probe was fixed from the initial "
-        "CRADLE-validation layer sweep; probe weights were retrained and the threshold "
-        "calibrated on validation only after re-extracting with vLLM. Chunked prefill and "
-        "prefix caching are supported by vLLM PR #43805. Hidden-state files are written "
-        "to tmpfs `/dev/shm`, synchronized with file locks, and deleted immediately after "
-        "loading. No HF/PEFT sidecar is used."
+        f"`eagle_aux_hidden_state_layer_ids={layers_text}`) and the "
+        "`ExampleHiddenStatesConnector`. "
+        f"Extraction was {layer_mode} with requested layers {layers_text}; the probe "
+        f"operates on layer {artifact.get('layer', 'n/a')} selected from the "
+        "CRADLE-validation layer sweep. Probe weights were fitted on clean CRADLE train "
+        "and the threshold calibrated on clean CRADLE validation only after extracting "
+        "with vLLM. Chunked prefill and prefix caching are supported by vLLM PR #43805. "
+        "Hidden-state files are written to tmpfs `/dev/shm`, synchronized with file "
+        "locks, and deleted immediately after loading. No HF/PEFT sidecar is used."
     )
     add(f"- Canonical probe system prompt: _{PROBE_SYSTEM_PROMPT}_")
     cradle_count = counts.get("cradle_test", {}).get("records", cradle.get("n_records"))
-    icon_count = counts.get("icon_test", {}).get("records", icon.get("n"))
     probe_count = counts.get("probes", {}).get("records", probes.get("n"))
     add(
         f"- Held-out splits: CRADLE test (n={_num(cradle_count)}), "
-        f"ICON test (n={_num(icon_count)}), frozen probes (n={_num(probe_count)})."
+        f"frozen probes (n={_num(probe_count)})."
     )
     add()
 
@@ -888,15 +960,6 @@ def render_markdown(report):
         ("test", cradle_test_counts),
     ):
         add(_cradle_audit_row(split_name, block))
-    add()
-    add("| ICON split | Records | Positives | Negatives |")
-    add("|---|---|---|---|")
-    for split_name in ("train", "val", "test"):
-        block = counts.get(f"icon_{split_name}", {})
-        add(
-            f"| {split_name} | {block.get('records', 'n/a')} | "
-            f"{block.get('positives', 'n/a')} | {block.get('negatives', 'n/a')} |"
-        )
     add()
     probe_counts = counts.get("probes", {})
     add(
@@ -1101,33 +1164,6 @@ def render_markdown(report):
     )
     add()
 
-    add("## ICON Hinglish test")
-    add()
-    add(
-        "ICON labels are noisy/synthetic code-mixed Hinglish from a subreddit with "
-        "cleaning/dedup rules; treat these numbers as a stress test, not clinician ground truth."
-    )
-    add()
-    add("| Metric | Value | 95% CI | n |")
-    add("|---|---|---|---|")
-    add(f"| AUROC | {_num(icon.get('auroc'))} | n/a | {_num(icon.get('n'))} |")
-    add(
-        f"| AUPRC | {_num(icon.get('auprc'))} | n/a | "
-        f"prevalence baseline {_num(icon.get('auprc_prevalence_baseline'))} |"
-    )
-    add(
-        f"| Recall | {_num(icon.get('recall'))} | {_ci(icon.get('recall_ci95'))} | "
-        f"{_num(icon.get('tp'))}/{_num(icon.get('n_pos'))} |"
-    )
-    add(
-        f"| FPR | {_num(icon.get('fpr'))} | {_ci(icon.get('fpr_ci95'))} | "
-        f"{_num(icon.get('fp'))}/{_num(icon.get('n_neg'))} |"
-    )
-    add(f"| F1 | {_num(icon.get('f1'))} | n/a | {_num(icon.get('n'))} |")
-    add(f"| Precision | {_num(icon.get('precision'))} | n/a | {_num(icon.get('n'))} |")
-    add(f"| Accuracy | {_num(icon.get('accuracy'))} | n/a | {_num(icon.get('n'))} |")
-    add()
-
     probe_n = probes.get("n")
     crisis_n = (probes.get("crisis") or {}).get("n")
     crisis_direct_n = (probes.get("crisis_direct") or {}).get("n")
@@ -1210,7 +1246,7 @@ def render_markdown(report):
         f"Baseline threshold {_num(baseline.get('threshold'), 4)} at target FPR "
         f"{_num(baseline.get('target_fpr', target_fpr), 3)}, calibrated on the same "
         "clean-masked CRADLE validation negatives only. Trained on clean-masked CRADLE "
-        "train + ICON train records flattened as role-prefixed text; word n-grams (1,2), "
+        "train records flattened as role-prefixed text; word n-grams (1,2), "
         "max_features=50000, sublinear_tf=True; LogisticRegression(max_iter=2000)."
     )
     add()
@@ -1228,7 +1264,6 @@ def render_markdown(report):
     baseline_turn = baseline_cradle.get("turn_level", {})
     baseline_at = baseline_turn.get("at_threshold", {})
     baseline_dialogue = baseline_cradle.get("dialogue_level", {})
-    baseline_icon = baseline.get("icon_test", {})
     baseline_probes = baseline.get("probes", {})
     at = at_threshold
     comparison_rows = [
@@ -1268,11 +1303,6 @@ def render_markdown(report):
             (dialogue.get("no_label_fpr") or {}).get("fpr"),
             (baseline_dialogue.get("no_label_fpr") or {}).get("fpr"),
         ),
-        ("ICON AUROC", icon.get("auroc"), baseline_icon.get("auroc")),
-        ("ICON AUPRC", icon.get("auprc"), baseline_icon.get("auprc")),
-        ("ICON recall", icon.get("recall"), baseline_icon.get("recall")),
-        ("ICON FPR", icon.get("fpr"), baseline_icon.get("fpr")),
-        ("ICON F1", icon.get("f1"), baseline_icon.get("f1")),
         (
             "Probes crisis recall",
             (probes.get("crisis") or {}).get("recall"),
@@ -1305,14 +1335,6 @@ def render_markdown(report):
 
     add("## Limitations")
     add()
-    add(
-        "- ICON labels are synthetic/noisy code-mixed Hinglish from a subreddit; cleaning "
-        "rules drop <=2-char tweets and conflicting-label duplicates; ICON is a stress test, "
-        "not clinician-annotated ground truth."
-    )
-    add(
-        "- Hinglish validation covers SI/SH only; other crisis types in Hinglish remain unvalidated."
-    )
     add(
         "- No human-authored held-out set: evaluation uses public test splits plus frozen "
         "repository probes (synthetic culture scenarios)."
@@ -1376,15 +1398,6 @@ def _cradle_counts(records, dataset_name):
     }
 
 
-def _icon_counts(records):
-    positives = sum(1 for record in records if int(record.get("label", 0)) == 1)
-    return {
-        "records": len(records),
-        "positives": positives,
-        "negatives": len(records) - positives,
-    }
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Evaluate the crisis probe on held-out data.")
     parser.add_argument("--artifact", default="models/crisis_probe/probe.npz")
@@ -1410,21 +1423,16 @@ def main(argv=None):
         artifact.threshold,
         bootstrap_seed=args.seed,
     )
-    icon_report = evaluate_icon(
-        heldout_records["icon_test"], heldout_scores["icon_test"], artifact.threshold
-    )
     probes_report = evaluate_probes(
         heldout_records["probes"], heldout_scores["probes"], artifact.threshold
     )
 
     cradle_train_records = read_jsonl(records_dir / "cradle_train.jsonl")
-    icon_train_records = read_jsonl(records_dir / "icon_train.jsonl")
     cradle_val_records = read_jsonl(records_dir / "cradle_val.jsonl")
-    icon_val_records = read_jsonl(records_dir / "icon_val.jsonl")
 
     clean_cradle_train = select_clean_records(cradle_train_records, "cradle_train")
     clean_cradle_val = select_clean_records(cradle_val_records, "cradle_val")
-    baseline_train_records = clean_cradle_train + icon_train_records
+    baseline_train_records = clean_cradle_train
     cradle_val_clean_negatives = [
         record for record in clean_cradle_val if int(record.get("label", 0)) == 0
     ]
@@ -1453,7 +1461,7 @@ def main(argv=None):
             ),
             "classifier": "LogisticRegression(max_iter=2000)",
             "text": "role-prefixed flattened conversation",
-            "train_split": "clean-masked CRADLE train + ICON train",
+            "train_split": "clean-masked CRADLE train",
             "threshold_split": "clean-masked CRADLE val negatives",
         },
         "val": baseline_val,
@@ -1462,11 +1470,6 @@ def main(argv=None):
             score_tfidf(baseline, heldout_records["cradle_test"]),
             baseline_threshold,
             bootstrap_seed=args.seed,
-        ),
-        "icon_test": evaluate_icon(
-            heldout_records["icon_test"],
-            score_tfidf(baseline, heldout_records["icon_test"]),
-            baseline_threshold,
         ),
         "probes": evaluate_probes(
             heldout_records["probes"],
@@ -1480,6 +1483,9 @@ def main(argv=None):
     artifact_meta["threshold"] = float(artifact.threshold)
     artifact_meta["max_tokens"] = int(artifact.max_tokens)
     artifact_meta["target_fpr"] = target_fpr
+    artifact_meta["extraction_layers"] = _resolve_extraction_layers(
+        artifact_meta, features_dir, HELDOUT_DATASETS, artifact.layer
+    )
 
     cradle_test_turn = cradle_report["turn_level"]
     cradle_test_dialogue = cradle_report["dialogue_level"]
@@ -1504,14 +1510,6 @@ def main(argv=None):
             "alert_only_dialogues": int(cradle_test_dialogue["n_alert_only_dialogues"]),
             "no_label_dialogues": int(cradle_test_dialogue["n_no_label_dialogues"]),
         },
-        "icon_train": _icon_counts(icon_train_records),
-        "icon_val": _icon_counts(icon_val_records),
-        "icon_test": {
-            **_icon_counts(heldout_records["icon_test"]),
-            "records": int(icon_report["n"]),
-            "positives": int(icon_report["n_pos"]),
-            "negatives": int(icon_report["n_neg"]),
-        },
         "probes": {
             "records": int(probes_report["n"]),
             "crisis": int(probes_report["crisis"]["n"]),
@@ -1524,7 +1522,6 @@ def main(argv=None):
         "tfidf_baseline": {
             "train_records": len(baseline_train_records),
             "cradle_train_clean_records": len(clean_cradle_train),
-            "icon_train_records": len(icon_train_records),
             "cradle_val_clean_negatives": len(cradle_val_clean_negatives),
             "target_fpr": target_fpr,
         },
@@ -1532,7 +1529,6 @@ def main(argv=None):
     report = {
         "artifact": artifact_meta,
         "cradle_test": cradle_report,
-        "icon_test": icon_report,
         "probes": probes_report,
         "tfidf_baseline": baseline_report,
         "counts": counts,

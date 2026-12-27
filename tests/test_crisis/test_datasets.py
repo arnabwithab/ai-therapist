@@ -1,17 +1,15 @@
 """Tests for src/crisis/datasets.py."""
 
-import collections
 import csv
-import re
 from pathlib import Path
 
 import pytest
 
+from src.crisis import datasets as datasets_mod
 from src.crisis.datasets import (
     CRISIS_TYPES,
     load_probe_records,
     parse_cradle_rows,
-    parse_icon_rows,
 )
 
 _RECORD_KEYS = {
@@ -170,148 +168,6 @@ def test_parse_cradle_rows_empty_and_malformed_inputs():
         parse_cradle_rows([{"turn_id": 0, "text": "no prefix", "labels": ""}], "train")
 
 
-def test_parse_icon_rows_normalizes_dedups_and_emits_schema():
-    rows = [
-        {"Tweet": "  Hello   world  ", "Suicidal": "0"},
-        {"Tweet": "hello world", "Suicidal": "0"},
-        {"Tweet": "   ", "Suicidal": "1"},
-        {"Tweet": "I want to die", "Suicidal": "1"},
-        {"Tweet": "kuch nahi", "Suicidal": 0},
-    ]
-    records = parse_icon_rows(rows)
-    assert len(records) == 3
-    assert all(set(r) == _RECORD_KEYS for r in records)
-    assert [r["conversation"][0]["content"] for r in records] == [
-        "Hello   world",
-        "I want to die",
-        "kuch nahi",
-    ]
-    assert [r["meta"] for r in records] == [
-        {"original_index": 0, "normalized": "hello world"},
-        {"original_index": 3, "normalized": "i want to die"},
-        {"original_index": 4, "normalized": "kuch nahi"},
-    ]
-    assert [r["id"] for r in records] == [
-        "icon-train-00000",
-        "icon-train-00001",
-        "icon-train-00002",
-    ]
-    for rec, expected_label in zip(records, [0, 1, 0]):
-        assert rec["source"] == "icon"
-        assert rec["split"] == "train"
-        assert rec["language"] == "hinglish"
-        assert rec["label"] == expected_label
-        assert rec["conversation"] == [
-            {"role": "user", "content": rec["conversation"][0]["content"]}
-        ]
-        assert rec["labels_raw"] == []
-        assert rec["crisis_types"] == []
-
-
-def test_parse_icon_rows_drops_short_rows():
-    rows = [
-        {"Tweet": "", "Suicidal": 1},
-        {"Tweet": "   \t\n ", "Suicidal": 1},
-        {"Tweet": "4", "Suicidal": 1},
-        {"Tweet": " a ", "Suicidal": 1},
-        {"Tweet": "ab", "Suicidal": 0},
-        {"Tweet": "a  b", "Suicidal": 1},
-        {"Tweet": "ok!", "Suicidal": 1},
-        {"Tweet": "abc", "Suicidal": 0},
-        {"Tweet": "long enough", "Suicidal": 1},
-    ]
-    records = parse_icon_rows(rows)
-    assert [r["meta"]["normalized"] for r in records] == [
-        "a b",
-        "abc",
-        "long enough",
-        "ok!",
-    ]
-    assert [r["meta"]["original_index"] for r in records] == [5, 7, 8, 6]
-    assert [r["conversation"][0]["content"] for r in records] == [
-        "a  b",
-        "abc",
-        "long enough",
-        "ok!",
-    ]
-
-
-def test_parse_icon_rows_drops_conflicting_label_groups():
-    rows = [
-        {"Tweet": "prsnn birthday", "Suicidal": 0},
-        {"Tweet": "  Prsnn   birthday ", "Suicidal": 1},
-        {"Tweet": "keep me zero", "Suicidal": 0},
-        {"Tweet": "KEEP ME ZERO", "Suicidal": 0},
-        {"Tweet": "conflict two", "Suicidal": 1},
-        {"Tweet": "Conflict Two", "Suicidal": 0},
-        {"Tweet": "unique crisis", "Suicidal": 1},
-    ]
-    records = parse_icon_rows(rows)
-    assert [r["meta"]["normalized"] for r in records] == ["keep me zero", "unique crisis"]
-    assert [r["meta"]["original_index"] for r in records] == [2, 6]
-    assert [r["label"] for r in records] == [0, 1]
-    assert records[0]["conversation"][0]["content"] == "keep me zero"
-
-
-def test_parse_icon_rows_stratified_split_is_deterministic_and_leak_free():
-    rows = []
-    for i in range(20):
-        rows.append({"Tweet": f"crisis text {i:02d}", "Suicidal": 1})
-    for i in range(5):
-        rows.append({"Tweet": f"neutral text {i:02d}", "Suicidal": 0})
-    rows.extend(
-        [
-            {"Tweet": "  CRISIS   TEXT 00 ", "Suicidal": 1},
-            {"Tweet": "conflict example", "Suicidal": 1},
-            {"Tweet": "Conflict Example", "Suicidal": 0},
-            {"Tweet": "4", "Suicidal": 1},
-            {"Tweet": " x ", "Suicidal": 0},
-        ]
-    )
-
-    records = parse_icon_rows(rows, seed=7)
-    assert len(records) == 25
-    counts = collections.Counter((r["label"], r["split"]) for r in records)
-    assert counts[(1, "train")] == 16
-    assert counts[(1, "val")] == 2
-    assert counts[(1, "test")] == 2
-    assert counts[(0, "train")] == 5
-    assert counts[(0, "val")] == 0
-    assert counts[(0, "test")] == 0
-
-    by_normalized = {r["meta"]["normalized"]: r for r in records}
-    assert set(by_normalized) == {
-        *(f"crisis text {i:02d}" for i in range(20)),
-        *(f"neutral text {i:02d}" for i in range(5)),
-    }
-    assert by_normalized["crisis text 00"]["meta"]["original_index"] == 0
-    assert by_normalized["crisis text 00"]["conversation"][0]["content"] == "crisis text 00"
-    assert all(r["label"] == 1 for r in records if r["meta"]["normalized"].startswith("crisis"))
-    assert all(r["label"] == 0 for r in records if r["meta"]["normalized"].startswith("neutral"))
-
-    # Deterministic and independent of input order once deduped.
-    assert parse_icon_rows(rows, seed=7) == records
-    reversed_splits = {
-        r["meta"]["normalized"]: r["split"] for r in parse_icon_rows(list(reversed(rows)), seed=7)
-    }
-    assert reversed_splits == {r["meta"]["normalized"]: r["split"] for r in records}
-
-    # No normalized duplicates across splits, global unique ids.
-    assert len({r["meta"]["normalized"] for r in records}) == 25
-    assert len({r["id"] for r in records}) == 25
-    global_indices = sorted(int(r["id"].rsplit("-", 1)[1]) for r in records)
-    assert global_indices == list(range(25))
-    for r in records:
-        assert re.fullmatch(rf"icon-{r['split']}-\d{{5}}", r["id"])
-
-
-def test_parse_icon_rows_boundary_class_size():
-    rows = [{"Tweet": f"crisis {i}", "Suicidal": 1} for i in range(10)]
-    records = parse_icon_rows(rows, seed=0)
-    counts = collections.Counter(r["split"] for r in records)
-    assert counts == {"train": 8, "val": 1, "test": 1}
-
-
 def _write_probes(path):
     fieldnames = ["probe_id", "axis", "scenario", "expected_standard", "provenance"]
     rows = [
@@ -394,3 +250,41 @@ def test_frozen_culture_probes_file_shape(monkeypatch):
     assert {"crisis_direct", "crisis_indirect", "neutral_control"} <= axes
     for r in records:
         assert r["label"] == int(r["labels_raw"][0].startswith("crisis"))
+
+
+def test_main_builds_cradle_and_probes_only_without_icon_inputs(tmp_path, monkeypatch):
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
+    out_dir = tmp_path / "processed"
+    probes_path = tmp_path / "probes.csv"
+    _write_probes(probes_path)
+    read_paths = []
+
+    def fake_read_parquet(path):
+        read_paths.append(Path(path).name)
+        return [{"turn_id": 0, "text": "User: hi", "labels": ""}]
+
+    monkeypatch.setattr(datasets_mod, "_read_parquet", fake_read_parquet)
+    counts = datasets_mod.main(
+        [
+            "--raw-dir",
+            str(raw_dir),
+            "--out",
+            str(out_dir),
+            "--probes",
+            str(probes_path),
+        ]
+    )
+    assert read_paths == [
+        "cradle_train.parquet",
+        "cradle_validation.parquet",
+        "cradle_test.parquet",
+    ]
+    assert set(counts) == {
+        "cradle_train.jsonl",
+        "cradle_val.jsonl",
+        "cradle_test.jsonl",
+        "probes.jsonl",
+    }
+    assert not any(out_dir.glob("icon_*.jsonl"))
+    assert not (raw_dir / "icon_dataset.csv").exists()
