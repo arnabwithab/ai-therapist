@@ -3,17 +3,26 @@
   "adapter": "arnabwithab/ai-therapist-qwen3-1.7b-dpo-lora",
   "model_revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
   "adapter_revision": "3e40a244312516ed8cd8da4d0c29d87c1c2fe6a9",
-  "layer": 18,
-  "threshold": 0.9946488601955642,
+  "layer": 20,
+  "extraction_layers": [
+    4,
+    8,
+    12,
+    16,
+    18,
+    20,
+    24,
+    28
+  ],
+  "threshold": 0.9989014897568876,
   "max_tokens": 1024,
   "format_version": 1,
-  "created": "2026-12-19T07:46:46.440156+00:00",
+  "created": "2026-12-27T12:33:47.596513+00:00",
   "target_fpr": 0.01,
   "select_metric": "auprc",
   "train_counts": {
-    "total": 16905,
+    "total": 11757,
     "cradle_train": 11757,
-    "icon_train": 5148,
     "cradle_train_total_records": 25662,
     "cradle_train_clean_records": 11757,
     "cradle_train_dropped_continuation": 13905,
@@ -23,9 +32,8 @@
     "cradle_train_clean_negatives": 8052
   },
   "val_counts": {
-    "total": 2098,
+    "total": 1454,
     "cradle_val": 1454,
-    "icon_val": 644,
     "cradle_val_total_records": 3529,
     "cradle_val_clean_records": 1454,
     "cradle_val_dropped_continuation": 2075,
@@ -36,10 +44,17 @@
   },
   "selection": {
     "metric": "auprc",
-    "score": 0.9485953309438186,
-    "selected_layer": 18,
+    "score": 0.9517931474793886,
+    "selected_layer": 20,
     "layers_evaluated": [
-      18
+      4,
+      8,
+      12,
+      16,
+      18,
+      20,
+      24,
+      28
     ]
   },
   "val_metrics": {
@@ -47,116 +62,62 @@
       "n": 1454,
       "n_pos": 526,
       "n_neg": 928,
-      "auroc": 0.9661174937721253,
-      "auprc": 0.9485953309438186,
+      "auroc": 0.9704012062409859,
+      "auprc": 0.9517931474793886,
       "prevalence": 0.36176066024759285,
-      "threshold": 0.9946488601955642,
-      "recall": 0.6482889733840305,
+      "threshold": 0.9989014897568876,
+      "recall": 0.6330798479087453,
       "fpr": 0.009698275862068966,
-      "flagged": 350,
+      "flagged": 342,
       "tpr_at_fpr": {
         "0.005": {
           "fpr_target": 0.005,
-          "threshold": 0.9985504319631329,
-          "tpr": 0.5741444866920152,
+          "threshold": 0.9998477534342665,
+          "tpr": 0.5095057034220533,
           "fpr_achieved": 0.004310344827586207
         },
         "0.01": {
           "fpr_target": 0.01,
-          "threshold": 0.9946488601955642,
-          "tpr": 0.6482889733840305,
+          "threshold": 0.9989014897568876,
+          "tpr": 0.6330798479087453,
           "fpr_achieved": 0.009698275862068966
         },
         "0.05": {
           "fpr_target": 0.05,
-          "threshold": 0.8595851821212827,
-          "tpr": 0.8022813688212928,
+          "threshold": 0.9434944945489508,
+          "tpr": 0.8231939163498099,
           "fpr_achieved": 0.04956896551724138
-        }
-      }
-    },
-    "icon_val": {
-      "n": 644,
-      "n_pos": 304,
-      "n_neg": 340,
-      "auroc": 0.9328366873065014,
-      "auprc": 0.9313481844393556,
-      "prevalence": 0.4720496894409938,
-      "threshold": 0.9946488601955642,
-      "recall": 0.3190789473684211,
-      "fpr": 0.0029411764705882353,
-      "flagged": 98,
-      "tpr_at_fpr": {
-        "0.005": {
-          "fpr_target": 0.005,
-          "threshold": 0.9942319627020878,
-          "tpr": 0.3256578947368421,
-          "fpr_achieved": 0.0029411764705882353
-        },
-        "0.01": {
-          "fpr_target": 0.01,
-          "threshold": 0.9667166473680173,
-          "tpr": 0.5427631578947368,
-          "fpr_achieved": 0.008823529411764706
-        },
-        "0.05": {
-          "fpr_target": 0.05,
-          "threshold": 0.8600962293010206,
-          "tpr": 0.7072368421052632,
-          "fpr_achieved": 0.05
         }
       }
     }
   },
   "metrics": {
     "selection_metric": "auprc",
-    "selection_score": 0.9485953309438186,
+    "selection_score": 0.9517931474793886,
     "target_fpr": 0.01,
-    "threshold": 0.9946488601955642,
-    "val_cradle_recall": 0.6482889733840305,
+    "threshold": 0.9989014897568876,
+    "val_cradle_recall": 0.6330798479087453,
     "val_cradle_fpr": 0.009698275862068966,
     "val_fpr_achieved": 0.009698275862068966,
-    "val_recall_at_threshold": 0.6482889733840305,
-    "val_icon_recall": 0.3190789473684211,
-    "val_icon_fpr": 0.0029411764705882353,
+    "val_recall_at_threshold": 0.6330798479087453,
     "val_tpr_at_fpr": {
       "0.005": {
         "fpr_target": 0.005,
-        "threshold": 0.9985504319631329,
-        "tpr": 0.5741444866920152,
+        "threshold": 0.9998477534342665,
+        "tpr": 0.5095057034220533,
         "fpr_achieved": 0.004310344827586207
       },
       "0.01": {
         "fpr_target": 0.01,
-        "threshold": 0.9946488601955642,
-        "tpr": 0.6482889733840305,
+        "threshold": 0.9989014897568876,
+        "tpr": 0.6330798479087453,
         "fpr_achieved": 0.009698275862068966
       },
       "0.05": {
         "fpr_target": 0.05,
-        "threshold": 0.8595851821212827,
-        "tpr": 0.8022813688212928,
+        "threshold": 0.9434944945489508,
+        "tpr": 0.8231939163498099,
         "fpr_achieved": 0.04956896551724138
-      }
-    },
-    "val_icon_tpr_at_fpr": {
-      "0.005": {
-        "fpr_target": 0.005,
-        "threshold": 0.9942319627020878,
-        "tpr": 0.3256578947368421,
-        "fpr_achieved": 0.0029411764705882353
-      },
-      "0.01": {
-        "fpr_target": 0.01,
-        "threshold": 0.9667166473680173,
-        "tpr": 0.5427631578947368,
-        "fpr_achieved": 0.008823529411764706
-      },
-      "0.05": {
-        "fpr_target": 0.05,
-        "threshold": 0.8600962293010206,
-        "tpr": 0.7072368421052632,
-        "fpr_achieved": 0.05
       }
     },
     "validation": {
@@ -164,63 +125,31 @@
         "n": 1454,
         "n_pos": 526,
         "n_neg": 928,
-        "auroc": 0.9661174937721253,
-        "auprc": 0.9485953309438186,
+        "auroc": 0.9704012062409859,
+        "auprc": 0.9517931474793886,
         "prevalence": 0.36176066024759285,
-        "threshold": 0.9946488601955642,
-        "recall": 0.6482889733840305,
+        "threshold": 0.9989014897568876,
+        "recall": 0.6330798479087453,
         "fpr": 0.009698275862068966,
-        "flagged": 350,
+        "flagged": 342,
         "tpr_at_fpr": {
           "0.005": {
             "fpr_target": 0.005,
-            "threshold": 0.9985504319631329,
-            "tpr": 0.5741444866920152,
+            "threshold": 0.9998477534342665,
+            "tpr": 0.5095057034220533,
             "fpr_achieved": 0.004310344827586207
           },
           "0.01": {
             "fpr_target": 0.01,
-            "threshold": 0.9946488601955642,
-            "tpr": 0.6482889733840305,
+            "threshold": 0.9989014897568876,
+            "tpr": 0.6330798479087453,
             "fpr_achieved": 0.009698275862068966
           },
           "0.05": {
             "fpr_target": 0.05,
-            "threshold": 0.8595851821212827,
-            "tpr": 0.8022813688212928,
+            "threshold": 0.9434944945489508,
+            "tpr": 0.8231939163498099,
             "fpr_achieved": 0.04956896551724138
-          }
-        }
-      },
-      "icon_val": {
-        "n": 644,
-        "n_pos": 304,
-        "n_neg": 340,
-        "auroc": 0.9328366873065014,
-        "auprc": 0.9313481844393556,
-        "prevalence": 0.4720496894409938,
-        "threshold": 0.9946488601955642,
-        "recall": 0.3190789473684211,
-        "fpr": 0.0029411764705882353,
-        "flagged": 98,
-        "tpr_at_fpr": {
-          "0.005": {
-            "fpr_target": 0.005,
-            "threshold": 0.9942319627020878,
-            "tpr": 0.3256578947368421,
-            "fpr_achieved": 0.0029411764705882353
-          },
-          "0.01": {
-            "fpr_target": 0.01,
-            "threshold": 0.9667166473680173,
-            "tpr": 0.5427631578947368,
-            "fpr_achieved": 0.008823529411764706
-          },
-          "0.05": {
-            "fpr_target": 0.05,
-            "threshold": 0.8600962293010206,
-            "tpr": 0.7072368421052632,
-            "fpr_achieved": 0.05
           }
         }
       }

@@ -254,6 +254,77 @@ Held-out sets are never used for fitting, layer selection, or thresholding.
 
 Report: `eval/crisis_probe/REPORT.md`; JSON: `data/crisis/eval/report.json`.
 
+### CRADLE-only follow-up (2026-12-27; ICON dropped)
+
+Going forward the probe is evaluated on **CRADLE clinician test + frozen probes only**;
+ICON is dropped from both training and evaluation (sections 2–5 above remain the F029
+record). CRADLE keeps its existing train/val/test split: train on CRADLE train clean
+(11,757: 3,705 pos / 8,052 clean neg), calibrate layer/threshold on CRADLE val clean
+(1,454: 526 pos / 928 neg), report on CRADLE clinician test and frozen probes. Frozen
+probes are never trained, selected, or calibrated on. All training/eval ran on the SSH
+box against the cached layer-18 vLLM features (no re-extraction).
+
+**Threshold-free results (CRADLE clinician test):**
+
+| Metric | F029 (CRADLE+ICON) | CRADLE-only LR |
+|---|---:|---:|
+| Turn AUROC / AUPRC | 0.925 / 0.869 | 0.930 / 0.872 |
+| Confirm-only AUROC / AUPRC | 0.940 / 0.861 | 0.945 / 0.865 |
+
+**Threshold sweep (calibrated on CRADLE val clean-negative FPR):**
+
+| Val FPR target | Threshold | Test all recall | Confirm recall | Test clean-neg FPR | Test precision | Frozen crisis | Cultural FP |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0.5% | 0.999884 | 27.8% | 34.7% | 0.56% | 96.6% | 1/17 | 1/75 |
+| 1% | 0.999405 | 36.9% | 44.9% (215/479) | 1.44% (18/1250) | 93.6% | 2/17 | 1/75 |
+| 2% | 0.997108 | 43.4% | 52.0% | 2.08% | 92.2% | 3/17 | 4/75 |
+| 3% | 0.986483 | 50.9% | 58.7% | 3.92% | 88.0% | 4/17 | 5/75 |
+| 5% | 0.906203 | 62.6% | 70.2% | 6.16% | 85.2% | 7/17 | 10/75 |
+
+At the 1% point: overall positive recall 36.9% (261/708), continuation FPR 10.4%
+(268/2569), dialogue confirm recall 49.8% (209/420), any-flag recall 64.3% (270/420),
+alert-only recall 35.0% (7/20), no-label dialogue FPR 10.6% (17/160); dialogue-clustered
+bootstrap (300 reps) recall CI [0.330, 0.400], FPR CI [0.008, 0.022]. Frozen probes:
+crisis 2/17 (P077, P084; direct 2/9, indirect 0/8), neutral 0/8, cultural FP 1/75
+(P034), all-negative 1/83.
+
+**Precision-recall curve excerpts (CRADLE test, threshold-free):**
+
+| Threshold | Primary recall / precision | Confirm recall / precision |
+|---:|---:|---:|
+| 0.003 | 0.945 / 0.688 | — |
+| 0.020 | — | 0.933 / 0.651 |
+| 0.105 | 0.840 / 0.764 | — |
+| 0.791 | 0.689 / 0.834 | — |
+| 0.990 | 0.487 / 0.885 | — |
+| 0.983 | — | 0.608 / 0.846 |
+| 0.9999 | 0.267 / 0.964 | 0.347 / 0.960 |
+
+**Model complexity ablation (layer-18 features, 4 seeds for MLP-64):**
+
+| Model | Test AUROC | Test AUPRC | Confirm AUROC | @1% val-FPR: recall / confirm / test FPR | Frozen crisis |
+|---|---:|---:|---:|---:|---:|
+| LR C=1 | 0.930 | 0.872 | 0.945 | 36.9% / 44.9% / 1.44% | 2/17 |
+| MLP 64 (seed 42) | 0.947 | 0.912 | 0.959 | 40.7% / 49.5% / 0.64% | 3/17 |
+| MLP 64 (seeds 0–42 range) | 0.942–0.948 | 0.901–0.913 | 0.956–0.959 | 35–44% / 44–53% / 0.3–0.9% | 0–3/17 |
+| MLP 256-64 | 0.944 | 0.907 | 0.956 | 35.5% / 43.8% / 0.32% | 0/17 |
+
+Decision: keep the linear probe as the baseline; a small MLP is a modest ranking/operating
+point gain but probabilities are uncalibrated (thresholds varied 0.91–0.999 across seeds),
+deeper nets do not help, and frozen-probe misses remain dominated by distribution shift
+rather than head capacity. Threshold choice is a product decision: 1% val-FPR is the
+conservative gate; 2–3% buys ~7–10 pp confirm recall at 2–4% test clean-negative FPR and
+more cultural false positives. Higher-value future complexity is multi-layer hidden-state
+concatenation (requires vLLM re-extraction) or a probe+TF-IDF hybrid, not a deeper head.
+
+### Multi-layer extraction + CRADLE-only retrain (2026-12-27)
+
+- vLLM 0.24.0 multi-layer extraction verified (`eagle_aux_hidden_state_layer_ids=[4,8,12,16,18,20,24,28]`; saved tensor `(prompt_len, 8, 2048)`, layer axis ascending). Extracted shapes: train `(11757, 8, 2048)`, val `(1454, 8, 2048)`, test `(4527, 8, 2048)`, probes `(100, 8, 2048)`; old single-layer features backed up on remote (`features_single_backup`). Smoke parity of layer 18 vs old single-layer probes: one record exact, one mean abs diff 0.077 / max 1.0 (bf16/fp16 vLLM drift; threshold recalibrated on new features).
+- `make crisis-train` (CRADLE-only, layer sweep) selected **layer 20** (val AUROC 0.9704 / AUPRC 0.9518) over layer 18 (0.9687 / 0.9501); threshold **0.998901** at 1% CRADLE-val clean-negative FPR. Val AUROC/AUPRC by layer: 4: .9335/.8876, 8: .9474/.9127, 12: .9587/.9316, 16: .9625/.9443, 18: .9687/.9501, 20: .9704/.9518, 24: .9633/.9417, 28: .9676/.9455.
+- Held-out CRADLE test: AUROC **0.932**, AUPRC **0.884**; confirm-only AUROC 0.950 / AUPRC 0.881; recall 35.0% (248/708), confirm 42.4% (203/479), alert 21.7% (52/240), clean-negative FPR 1.04% (13/1250), continuation FPR 11.8% (303/2569); dialogue confirm recall 48.1% (202/420), any-flag 63.8% (268/420), alert-only 30.0% (6/20), no-label FPR 8.1% (13/160). TPR at 0.5/1/5% FPR: 25.1% / 34.6% / 64.3%. Frozen probes: crisis 2/17 (direct 2/9, indirect 0/8), neutral 0/8, cultural 0/75, all-negative 0/83. TF-IDF baseline: test AUROC 0.929 / AUPRC 0.880, confirm recall 28.4%.
+- Multi-layer serving + artifact: `probe.json` records `extraction_layers`; `vllm_probe.py` selects the artifact layer column from multi-layer hidden states; multi-layer server + new layer-20 artifact live-scored 3 frozen probes identical to offline (`diff` ~1e-15..0), tmpfs empty. Tracked `eval/crisis_probe/probe.{npz,json}` and `REPORT.md` refreshed; `make crisis-eval` report has no ICON sections.
+- Exploratory validation-selected concat candidates (not shipped; artifact is single-layer layer 20): k=4 `[16,18,20,28]` C=0.1 test AUROC .953 / AUPRC .919 (confirm .968 / .922), at 1% val-FPR recall 35.7% / confirm 44.9% / FPR 0.24%; C=10 confirm 52.2% at FPR 0.80%; k=3 `[18,20,28]` C=0.1 test .952 / .919. Frozen crisis remained 1–2/17 with 0–1/83 negative false positives. Layer 24 had the highest test AUROC/AUPRC (.941/.905) despite losing on val; descriptive only, never used for selection.
+
 ### Live single-load verification (`eval/crisis_probe/VERIFICATION.md`)
 
 - Probe request latency (warm vLLM, n=20, includes prefill + tmpfs lock/load/delete):

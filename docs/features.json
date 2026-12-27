@@ -1,13 +1,13 @@
 {
   "project": "ai-therapist",
-  "last_updated": "2026-12-19",
+  "last_updated": "2026-12-27",
   "summary": {
     "total": 26,
     "completed": 26,
     "in_progress": 0,
     "planned": 0,
     "deferred": 0,
-    "tests_passing": 469,
+    "tests_passing": 498,
     "tests_failing": 0,
     "tests_missing": 0
   },
@@ -1082,7 +1082,7 @@
     {
       "id": "F029",
       "name": "Crisis-risk probe router (frozen-1.7B hidden-state classifier + deterministic helpline routing)",
-      "description": "Deterministic pre-generation crisis gate over the frozen served model (Qwen/Qwen3-1.7B + arnabwithab/ai-therapist-qwen3-1.7b-dpo-lora): extract last-prompt-token hidden states with the serving chat template, train a small probe on public crisis data (CRADLE-Dialogue 7 types + ICON Hinglish SI), evaluate against held-out public test splits + frozen culture probes (17 crisis / 8 controls / 75 cultural), and route flagged turns to a hard-coded India helpline response (112, Tele MANAS 14416, Vandrevala) instead of relying on the prompt. Off/shadow/enforce modes; no backbone retraining; local-only data and artifacts.",
+      "description": "Deterministic pre-generation crisis gate over the frozen served model (Qwen/Qwen3-1.7B + arnabwithab/ai-therapist-qwen3-1.7b-dpo-lora): extract last-prompt-token multi-layer hidden states with the serving chat template, train a small linear probe on CRADLE-Dialogue train (7 crisis types; ICON dropped), select layer/threshold on CRADLE validation, evaluate on the held-out CRADLE clinician test split + frozen culture probes (17 crisis / 8 controls / 75 cultural), and route flagged turns to a hard-coded India helpline response (112, Tele MANAS 14416, Vandrevala) instead of relying on the prompt. Off/shadow/enforce modes; no backbone retraining; local-only data and artifacts.",
       "status": "completed",
       "priority": "high",
       "module": "src/crisis",
@@ -1100,17 +1100,17 @@
           "tests/test_backend/test_crisis.py",
           "tests/test_backend/test_crisis_routes.py"
         ],
-        "notes": "469 passed, 1 skipped full suite; F029 covers data/format, artifact contract, hidden-state IO (lock/bf16/sweep), vLLM extraction/probe client, router off/shadow/enforce + fail-open + env validation, routes, train/eval metrics/provenance/report."
+        "notes": "498 passed, 1 skipped full suite; F029 covers data/format, artifact contract, hidden-state IO (lock/bf16/sweep), multi-layer vLLM extraction (strictly ascending unique layer lists), multi-layer artifact column selection, CRADLE-only train/eval metrics/provenance/report, router off/shadow/enforce + fail-open + env validation, routes."
       },
       "subtasks": [
         {
           "id": "F029-1",
-          "name": "Dataset pipeline: ICON Hinglish + CRADLE-Dialogue parsed to unified JSONL schema (PsySUICIDE optional, not needed); frozen culture probes held out; dedup/leakage checks",
+          "name": "Dataset pipeline: CRADLE-Dialogue parsed to unified JSONL schema (ICON dropped); frozen culture probes held out; dedup/leakage checks",
           "status": "completed"
         },
         {
           "id": "F029-2",
-          "name": "Hidden-state extraction + separability spike on remote box: last-prompt-token activations from Qwen3-1.7B+DPO LoRA, layer sweep, TF-IDF baseline",
+          "name": "Hidden-state extraction + separability spike on remote box: last-prompt-token multi-layer activations from Qwen3-1.7B+DPO LoRA via vLLM extract_hidden_states, layer sweep, TF-IDF baseline",
           "status": "completed"
         },
         {
@@ -1120,16 +1120,16 @@
         },
         {
           "id": "F029-4",
-          "name": "Held-out evaluation + proof report: ICON test, CRADLE clinician test, frozen 17 crisis / 8 control / 75 cultural probes; AUROC/AUPRC, recall-at-FPR, per-type and Hinglish slices, latencies",
+          "name": "Held-out evaluation + proof report: CRADLE clinician test + frozen 17 crisis / 8 control / 75 cultural probes; AUROC/AUPRC, recall-at-FPR, per-type slices, latencies (ICON dropped)",
           "status": "completed"
         },
         {
           "id": "F029-5",
-          "name": "Serving integration: single-load vLLM hidden-state probe client + backend/core/crisis.py router with hard-coded helpline response (112/14416/Vandrevala), off/shadow/enforce modes, /api/chat + /v1 wiring, tmpfs cleanup, tests, Makefile targets",
+          "name": "Serving integration: single-load vLLM multi-layer hidden-state probe client + backend/core/crisis.py router with hard-coded helpline response (112/14416/Vandrevala), off/shadow/enforce modes, /api/chat + /v1 wiring, tmpfs cleanup, tests, Makefile targets",
           "status": "completed"
         }
       ],
-      "notes": "Done 2026-12-19; migrated to single-load vLLM 0.24.0 (PR #43805) hidden-state extraction so the same vLLM server generates replies and extracts probe hidden states (HF/PEFT scorer sidecar removed). Layer 18 fixed from initial CRADLE-val sweep; features re-extracted through vLLM `/v1/completions` prompt token IDs with `extract_hidden_states` + `ExampleHiddenStatesConnector` (chunked prefill + prefix caching; tmpfs `/dev/shm/crisis_hs` lock-synchronized read + cleanup/sweep); probe retrained/calibrated on validation only. Artifact eval/crisis_probe/probe.npz+json (threshold 0.994649 at 1% CRADLE-val clean-negative FPR; pinned Qwen3-1.7B@70d244cc + DPO LoRA@3e40a244). Held-out proof eval/crisis_probe/REPORT.md: CRADLE clinician test AUROC 0.925 (confirm-only 0.940), confirm recall 44.3% at 1.4% clean-negative FPR, dialogue confirm recall 48.8% by first confirm / 63.8% any-flag, no-label dialogue FPR 8.1%; ICON test AUROC 0.917, recall 30.9%, FPR 0.6%; frozen probes 0/17 crisis at locked threshold, 0/8 neutral FPs, 1/75 cultural FP (P002). TF-IDF baseline AUROC 0.939 but confirm recall 25.3% / dialogue confirm recall 24.5%. Live single-load verification eval/crisis_probe/VERIFICATION.md: probe median 33.7ms; 98/100 frozen probe scores match offline, 1 threshold flip (P080) from vLLM numerics; enforce-mode e2e (stream/non-stream `/api/chat` + `/v1`, DB persistence, normal RAG+vLLM turn) passed; tmpfs hidden files swept (TTL 60s + startup/shutdown force). Remote stack left running vLLM :8000 + backend :8001 (no sidecar). Limitations: conservative threshold misses most frozen probes; Hinglish outside SI/SH unvalidated; CRADLE test protocol shift and ICON label noise documented.",
+      "notes": "Done 2026-12-19; CRADLE-only multi-layer follow-up 2026-12-27 (ICON dropped from datasets/training/eval/report). Single-load vLLM 0.24.0 (PR #43805) hidden-state extraction; Makefile default CRISIS_LAYERS=4,8,12,16,18,20,24,28; features re-extracted through vLLM `/v1/completions` prompt token IDs with `extract_hidden_states` + `ExampleHiddenStatesConnector` (chunked prefill + prefix caching; tmpfs `/dev/shm/crisis_hs` lock-synchronized read + cleanup/sweep); probe trained/calibrated on CRADLE train/val only. Artifact eval/crisis_probe/probe.npz+json (layer 20 selected by CRADLE-val AUPRC 0.9518; threshold 0.998901 at 1% val clean-negative FPR; extraction_layers=[4,8,12,16,18,20,24,28]; pinned Qwen3-1.7B@70d244cc + DPO LoRA@3e40a244); multi-layer probe client selects artifact layer column. Held-out proof eval/crisis_probe/REPORT.md: CRADLE clinician test AUROC 0.932 (confirm 0.950) / AUPRC 0.884, recall 35.0% (248/708), confirm recall 42.4% (203/479) at 1.04% clean-negative FPR (13/1250), continuation FPR 11.8%, dialogue confirm recall 48.1% / any-flag 63.8%, no-label dialogue FPR 8.1%; frozen probes crisis 2/17 (direct 2/9, indirect 0/8), neutral 0/8, cultural 0/75, all-negative 0/83; TF-IDF baseline AUROC 0.929 / AUPRC 0.880, confirm recall 28.4%. Earlier CRADLE-only layer-18 LR run (test AUROC 0.930/AUPRC 0.872, confirm recall 44.9%) and MLP-64 ablation (test AUROC 0.942-0.948/AUPRC 0.901-0.913, frozen 0-3/17) kept linear probe; exploratory multi-layer concat k=4 [16,18,20,28] C=0.1 test AUROC .953/AUPRC .919 (not shipped). Live multi-layer server check: 3 frozen probes matched offline scores (diff ~0), tmpfs empty. Limitations: conservative threshold misses most frozen probes (2/17); continuation/dialogue FPR inflated; public splits + tiny frozen probes only; fail-open; numeric drift near threshold; default off. Historical single-load verification: eval/crisis_probe/VERIFICATION.md (probe median 33.7ms; enforce-mode e2e stream/non-stream `/api/chat` + `/v1`; tmpfs sweep).",
       "added": "2026-12-19",
       "completed": "2026-12-19"
     }
