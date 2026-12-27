@@ -228,10 +228,12 @@ never copy one layer's vector to another.
   used for selection. Slices always reported with counts/CIs: confirm-all/confirm-only/
   alert-only/both/all-label, continuation, acute vs abuse, ongoing vs past, per-type where
   n permits (child abuse CA n=38, sexual harassment SHA n=65 — descriptive only).
-- **Outputs stay local/gitignored except the lock manifest:** phase-4 data, features and
-  stage JSON/MD outputs live under `data/crisis/phase4/`; no new or modified files under
-  `eval/`; no profile/user data. The single `candidate_lock.json` (and its SHA-256) is
-  git-committed before `locked_eval` (explicitly approved lock artifact only).
+- **Outputs stay local/gitignored except the lock manifest hash:** phase-4 data, features
+  and stage JSON/MD outputs live under `data/crisis/phase4/`; no new or modified files
+  under `eval/`; no profile/user data. The lock manifest
+  `data/crisis/phase4/candidate_lock.json` may stay local; its SHA-256 is pinned in
+  tracked `phase4_lock.sha256` committed before `locked_eval` (or the manifest and sidecar
+  are force-added with explicit approval).
 
 ## 3. Claims, hypotheses and pre-registration contract
 
@@ -406,16 +408,20 @@ extraction/intervention/test/frozen-probe evaluation. Constants live in tracked
 `src/crisis/phase4_config.py`. After P1 val selection and before the first `locked_eval`
 test unblinding write `data/crisis/phase4/candidate_lock.json` containing: candidate 1
 `l1`, `include_candidate_2` boolean and full candidate-2 recipe if true, pre-locked
-P0 val bake-off/control definitions, and the complete H2 manifest (`L*`, direction
-recipes, seeds, α grid, controls, endpoint/verdict and val-screen rules) so deferred P2
-opt-in cannot change locked H2 test arms. Lock hashes cover `phase4_config.py`, the git
-commit SHA of phase-4 code, and SHA-256 of **pre-existing** cached input/train/val
-features — never vLLM-reextracted or intervened features that do not exist yet; derived
-feature hashes are computed into a run manifest before test labels are scored in that
-`locked_eval` call. Lock must be tamper-evident: commit the lock (or its SHA-256 into a
-tracked file) with user approval before `locked_eval` runs. `locked_eval` appends every
-lock hash, timestamp, stage/purpose, arms and outcome (including stops/failures) to
-append-only `data/crisis/phase4/test_attempts.jsonl`, and the report lists all entries.
+P0 val bake-off/control definitions, planning MDE, and the complete H2 manifest (`L*`,
+direction recipes, seeds, α grid, random layers, controls, endpoint/verdict and
+val-screen rules) so deferred P2 opt-in cannot change locked H2 test arms. Lock hashes
+cover `phase4_config.py`, the git commit SHA of phase-4 code (verified unchanged in
+`src/crisis` after that commit), and SHA-256 of **pre-existing** cached four-dataset
+features (`cradle_train/cradle_val/cradle_test/probes.npz`) — never vLLM-reextracted
+or intervened features that do not exist yet; derived feature hashes are computed into
+a run manifest before test labels are scored in that `locked_eval` call. Lock must be
+tamper-evident: commit `phase4_lock.sha256` (pinning the manifest SHA) in the repo root
+with user approval before `locked_eval` runs; the config verifies manifest schema,
+sidecar/hash match, committed clean state, code/config hashes, and feature hashes.
+`locked_eval` appends every lock hash, timestamp, stage/purpose, arms and outcome
+(including stops/failures) to append-only `data/crisis/phase4/test_attempts.jsonl`, and
+the report lists all entries.
 Enforcement lives in one shared `require_test_unlock(purpose)` helper in
 `phase4_config.py` called by **every** module that computes test-label metrics or
 candidate frozen-probe scores (`phase4_baselines`, `phase4_sweep`, `phase4_eval`, and
@@ -489,11 +495,14 @@ matching vLLM, and verify the mapping empirically; never equate HF index 28 with
 without checking.
 
 **Blocking parity gate:** on 100 frozen probes + 250 stratified CRADLE-val records (350
-rows), before vector comparison assert exact rendered-prompt input token IDs match
-between HF and vLLM on every row (record chat-template hash, `max_tokens=1024`, and
-**left** truncation side so the final assistant-prefix token is retained; fail parity if
-any prompt's token IDs differ). Compare against a fresh vLLM extraction using the
-current production 8-layer server config
+rows; all clean CRADLE-val rows hitting prompt truncation are forced into the 250 so the
+truncation path is exercised — 10 rows on the current cache), before vector comparison
+assert exact rendered-prompt input token IDs match between HF and vLLM on every row
+(record chat-template hash, `max_tokens=1024`, and **left** truncation side so the final
+assistant-prefix token is retained; fail parity if any prompt's token IDs differ; also
+capture live sent/returned prompt IDs through the vLLM request hook and state that vLLM
+does not tokenize chat templates server-side). Compare against a fresh vLLM extraction
+using the current production 8-layer server config
 (`extraction_layers=[4,8,12,16,18,20,24,28]`, ascending model order) on the same rows;
 no layer-list expansion and no new vLLM code. If parity coverage of layers 1/27 is
 wanted later, separate single-layer smoke runs can be added only if verified; record
@@ -781,8 +790,10 @@ files.
   `bakeoff.json` (pre-lock val bake-off; post-lock test columns written via `locked_eval`).
 - `src/crisis/phase4_extract.py` — offline HF/PEFT extractor (hooks on decoder blocks for
   IDs 0..28, pinned revisions, backbone-only no lm_head, left-padding last-token
-  `[:, -1, :]`, length-bucketed batches, checkpoint/resume, SHA-256 metadata, backend tag)
-  and `--verify-parity` parity runner; never touches production server config.
+  `[:, -1, :]`, length-bucketed batches, atomic checkpoint/resume with disk-backed final
+  assembly, sidecar manifest with feature SHA-256, backend tag) and parity runner
+  `--mode parity --stage {vllm,compare,all}` (vLLM stage while the crisis server runs,
+  HF compare after stopping it); never touches production server config.
 - `src/crisis/phase4_sweep.py` — per-layer/control probes and val curve; writes
   `curve.json` and `curve.md`; feeds `phase4-lock`. Never writes final `report.md`.
 - `src/crisis/phase4_directions.py` — **P2-only/conditional:** Δμ, raw-space LR `w_raw`,
@@ -928,7 +939,7 @@ authoritative; superseded line values are intentionally not repeated here).
 | Layer curve architecture/lexical/history confounds; MLP>LR; subset/span/sampling ambiguity | Nuisance controls separated from MLP-64 non-linearity reference; exact dialogue-level subset sampling, spans, history/length edits and val pass bar; simultaneous bands over 29 indices (§3 H1, §5, §10) |
 | Self-ablation/circularity; gated replies bypass model; single-direction vs subspace overclaim | Gate track separated from interpretability; ablation never improves/deploys F029; claims restricted to layer-28 linear readout on these prompts (§0–§1, §3, §6) |
 | Label ambiguity, counts, clean rows vs continuation, denominators; duplicate audit | Explicit `y=1` union and disjoint confirm slices, clean-only primary metrics, confirm-all denominator verified against current layer-20 42.4% (203/479), continuation FPR defined separately, frozen audit constants in config (§2) |
-| Baseline vs historical runs conflation; threshold tolerance vs drift; CPU tests | Current committed CRADLE-only multi-layer layer-20 baseline (threshold 0.998901, AUROC .932/AUPRC .884, frozen 2/17) separated from §10.2/§10.3 historical layer-18 runs; new CRADLE-only phase-4 wrappers in `src/crisis` (no `train.py`/`eval_probe.py`/`eval/` edits); SHA-conditional threshold tolerance; remote reproduction JSON, CPU golden fixtures (§2, §4.1, §8) |
+| Baseline vs historical runs conflation; threshold tolerance vs drift; CPU tests | Current committed CRADLE-only multi-layer layer-20 baseline (threshold 0.998901, AUROC .932/AUPRC .884, frozen 2/17) separated from §10.2/§10.3 historical layer-18 runs; new CRADLE-only phase-4 modules in `src/crisis` plus only the two narrow backend-rejection guards in `train.py`/`vllm_probe.py` (no `eval_probe.py`/`features.py`/`eval/` edits); SHA-conditional threshold tolerance; remote reproduction JSON, CPU golden fixtures (§2, §4.1, §8) |
 | H3 FPR-shift reward, non-deterministic matched-FPR rule, harm-bound ambiguity, power | Deterministic interpolated `R_q(q=0.01)` on clean test rows with confirm-all numerator; val-threshold deployment check with val+test threshold bootstrap; point-estimate harm bounds with denominators/160-dialogue reference; one confirmatory test; planning MDE `2.80×SE_val` in lock (§3, §7) |
 | H2 verdict non-exhaustive/CI-unbounded/KL vs necessity logic, refit leakage | Single 4-step exhaustive verdict (`D0`, `M_rand`, percentile CIs, conditional-bootstrap caveat); KL breach = uninterpretable, random match = inconclusive; standardizer fit on intervened train only; layer-28 pre-norm boundary stated; analytic `L*` check (§3, §6) |
 | Direction identities/undefined vectors | Sign-flip deleted (projection invariant); random unit controls; `w_raw = coef_/scale_`; probe-orthogonal to `ŵ_LR`; seeded permutations/random layers; zero-norm error before lock (§6) |

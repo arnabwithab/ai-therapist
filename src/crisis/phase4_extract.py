@@ -21,6 +21,7 @@ from src.crisis.features import (
     EXTRACTION_BACKEND,
     clean_filter_indices,
     load_tokenizer,
+    parse_layers_spec,
     read_jsonl,
     require_layers,
     save_features_npz,
@@ -211,6 +212,8 @@ def _atomic_save_npz(path, payload):
 def save_research_features(out_path, hidden, layers, record_indices, record_ids, metadata):
     """Atomically write research features + sidecar manifest with feature SHA-256."""
     hidden = np.asarray(hidden, dtype=np.float16)
+    if not np.all(np.isfinite(hidden)):
+        raise ValueError("hidden contains non-finite values")
     layers_arr = np.asarray(layers, dtype=np.int64).reshape(-1)
     indices = np.asarray(record_indices, dtype=np.int64).reshape(-1)
     record_ids = [str(item) for item in record_ids]
@@ -256,6 +259,13 @@ def _existing_output_matches(out_path, config_hash):
     return sidecar.get("feature_sha256") == cfg.sha256_file(out_path)
 
 
+def _load_sidecar(out_path):
+    try:
+        return json.loads(_sidecar_path(out_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 def extract_with_checkpoints(
     *,
     out_path,
@@ -282,7 +292,7 @@ def extract_with_checkpoints(
         raise ValueError("token_ids_list must be non-empty")
     if record_indices.shape[0] != n_rows or len(record_ids) != n_rows:
         raise ValueError("record_indices/record_ids length must match token_ids_list")
-    if len(token_ids_list) != len(set(record_ids)):
+    if len(set(record_ids)) != n_rows:
         raise ValueError("record_ids must be unique")
     if not _is_positive_int(hidden_dim):
         raise ValueError("hidden_dim must be a positive integer")
@@ -302,6 +312,7 @@ def extract_with_checkpoints(
     )
     token_ids_sha = cfg.sha256_bytes(json.dumps(token_ids_list).encode("utf-8"))
     indices_sha = cfg.sha256_bytes(record_indices.tobytes())
+    record_ids_sha = cfg.sha256_bytes(json.dumps(record_ids).encode("utf-8"))
     config_payload = {
         "metadata": base_meta,
         "layers": layers,
@@ -311,28 +322,53 @@ def extract_with_checkpoints(
         "batches": batches,
         "token_ids_sha256": token_ids_sha,
         "record_indices_sha256": indices_sha,
+        "record_ids_sha256": record_ids_sha,
     }
     config_hash = cfg.sha256_bytes(
         json.dumps(config_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     )
+    ckpt_dir = out_path.parent / ".ckpt" / out_path.stem
+    manifest_path = ckpt_dir / "manifest.json"
+    stale_ckpt_manifest = None
+    if manifest_path.exists():
+        try:
+            stale_ckpt_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            stale_ckpt_manifest = None
+    ckpt_matches_config = (
+        isinstance(stale_ckpt_manifest, dict)
+        and stale_ckpt_manifest.get("config_hash") == config_hash
+        and stale_ckpt_manifest.get("n_rows") == n_rows
+        and stale_ckpt_manifest.get("batches") == batches
+    )
     if out_path.exists() or _sidecar_path(out_path).exists():
         if resume and _existing_output_matches(out_path, config_hash):
+            sidecar = _load_sidecar(out_path)
+            shutil.rmtree(ckpt_dir, ignore_errors=True)
+            try:
+                ckpt_dir.parent.rmdir()
+            except OSError:
+                pass
             return {
                 "skipped": True,
                 "completed_batches": len(batches),
                 "total_batches": len(batches),
                 "config_hash": config_hash,
+                "feature_sha256": sidecar.get("feature_sha256") if sidecar else None,
             }
-        if resume:
+        orphan_output = out_path.exists() and not _sidecar_path(out_path).exists()
+        if resume and orphan_output and ckpt_matches_config:
+            # Crash after final npz write but before sidecar: continue from valid checkpoints.
+            out_path.unlink()
+        elif resume:
             raise ValueError(
                 "existing output does not match checkpoint config/hash; use resume=False to overwrite"
             )
-        for path in (out_path, _sidecar_path(out_path)):
-            if path.exists():
-                path.unlink()
+        else:
+            for path in (out_path, _sidecar_path(out_path)):
+                if path.exists():
+                    path.unlink()
 
-    ckpt_dir = out_path.parent / ".ckpt" / out_path.stem
-    manifest_path = ckpt_dir / "manifest.json"
     if not resume and ckpt_dir.exists():
         shutil.rmtree(ckpt_dir)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -356,17 +392,10 @@ def extract_with_checkpoints(
         completed = {}
     manifest["completed"] = {str(key): value for key, value in sorted(completed.items())}
 
-    def write_manifest():
-        _atomic_write_json(manifest_path, manifest)
-
-    if not manifest_path.exists():
-        write_manifest()
-
     seed = base_meta.get("seed")
     if progress is None:
         progress = lambda _message: None
-    comp_cache = {}
-    # Validate and load already completed batches first.
+    # Validate already completed batches one at a time (never accumulate them in RAM).
     for batch_index in sorted(completed):
         entry = completed[batch_index]
         batch_file = ckpt_dir / entry.get("file", "")
@@ -380,11 +409,14 @@ def extract_with_checkpoints(
             raise ValueError(f"checkpoint batch {batch_index} shape mismatch")
         if positions.tolist() != list(expected_positions):
             raise ValueError(f"checkpoint batch {batch_index} positions mismatch")
-        comp_cache[batch_index] = hidden
+    if not manifest_path.exists():
+        _atomic_write_json(manifest_path, manifest)
+    else:
+        _atomic_write_json(manifest_path, manifest)
 
     started = time.perf_counter()
     for batch_index, positions in enumerate(batches):
-        if batch_index in comp_cache:
+        if batch_index in completed:
             continue
         batch_ids = [token_ids_list[i] for i in positions]
         hidden_batch = np.asarray(run_batch(batch_ids), dtype=np.float16)
@@ -404,28 +436,46 @@ def extract_with_checkpoints(
                 "layers": np.asarray(layers, dtype=np.int64),
             },
         )
+        del hidden_batch
         file_sha = cfg.sha256_file(batch_file)
         completed[batch_index] = {"file": batch_file.name, "sha256": file_sha}
-        comp_cache[batch_index] = hidden_batch
         manifest["completed"] = {str(key): value for key, value in sorted(completed.items())}
-        write_manifest()
+        _atomic_write_json(manifest_path, manifest)
         elapsed = time.perf_counter() - started
         progress(
             f"[checkpoint] batch {batch_index + 1}/{len(batches)} rows={len(positions)} "
             f"elapsed={elapsed:.1f}s"
         )
 
-    hidden_all = np.empty((n_rows, len(layers), hidden_dim), dtype=np.float16)
+    # Assemble row-ordered output on disk (memmap) so full arrays are not held in RAM.
+    memmap_path = ckpt_dir / "hidden_all.memmap"
+    hidden_all = np.memmap(
+        memmap_path,
+        dtype=np.float16,
+        mode="w+",
+        shape=(n_rows, len(layers), hidden_dim),
+    )
     seen = np.zeros(n_rows, dtype=bool)
-    for positions in batches:
-        for pos in positions:
-            seen[pos] = True
+    for batch_index, positions in enumerate(batches):
+        entry = completed.get(batch_index)
+        if entry is None:
+            raise ValueError(f"missing checkpoint batch {batch_index}")
+        batch_file = ckpt_dir / entry["file"]
+        with np.load(batch_file, allow_pickle=False) as data:
+            hidden_batch = data["hidden"]
+            saved_positions = data["row_positions"]
+        if saved_positions.tolist() != list(positions):
+            raise ValueError(f"checkpoint batch {batch_index} positions mismatch")
+        if hidden_batch.shape != (len(positions), len(layers), hidden_dim):
+            raise ValueError(f"checkpoint batch {batch_index} shape mismatch")
+        for local_i, row_pos in enumerate(positions):
+            if seen[row_pos]:
+                raise ValueError("batch plan repeats a row")
+            hidden_all[row_pos] = hidden_batch[local_i]
+            seen[row_pos] = True
     if not np.all(seen):
         raise ValueError("batch plan did not cover every row exactly once")
-    for batch_index, positions in enumerate(batches):
-        hidden_batch = comp_cache[batch_index]
-        for local_i, row_pos in enumerate(positions):
-            hidden_all[row_pos] = hidden_batch[local_i]
+    hidden_all.flush()
     final_meta = {**base_meta, "checkpoint_config_hash": config_hash}
     if seed is not None:
         final_meta["seed"] = seed
@@ -437,6 +487,7 @@ def extract_with_checkpoints(
         record_ids,
         final_meta,
     )
+    del hidden_all
     shutil.rmtree(ckpt_dir, ignore_errors=True)
     try:
         ckpt_dir.parent.rmdir()
@@ -520,15 +571,20 @@ def load_peft_backbone(device=cfg.HF_EXTRACTION_DEVICE):
 def _tensor_to_last_token_np(output, dtype=np.float16):
     if isinstance(output, (tuple, list)):
         output = output[0]
-    tensor = output
-    if hasattr(tensor, "to"):
-        tensor = tensor.detach().to(dtype=__import__("torch").float32).cpu()
-    arr = np.asarray(tensor.numpy() if hasattr(tensor, "numpy") else tensor)
-    if arr.ndim != 3:
-        raise ValueError(f"layer hook output must be (batch, tokens, dim), got {arr.shape}")
-    if arr.shape[1] == 0:
+    shape = getattr(output, "shape", None)
+    if shape is None or len(shape) != 3:
+        raise ValueError(f"layer hook output must be (batch, tokens, dim), got {shape}")
+    if shape[1] == 0:
         raise ValueError("layer hook output has zero tokens")
-    return arr[:, -1, :].astype(dtype)
+    tensor = output[:, -1, :]
+    if hasattr(tensor, "detach"):
+        tensor = tensor.detach()
+    if hasattr(tensor, "float"):
+        tensor = tensor.float()
+    if hasattr(tensor, "cpu"):
+        tensor = tensor.cpu()
+    arr = tensor.numpy() if hasattr(tensor, "numpy") else np.asarray(tensor)
+    return arr.astype(dtype)
 
 
 def extract_batch_with_model(bundle, batch_input_ids, pad_id, layers=cfg.ALL_LAYER_IDS):
@@ -855,6 +911,8 @@ def extract_dataset_research(
     """Render canonical prompts + extract a dataset with checkpointed research features."""
     from src.crisis.features import select_record_indices
 
+    if not isinstance(input_jsonl_sha256, str) or not input_jsonl_sha256.strip():
+        raise ValueError("input_jsonl_sha256 is required for research features")
     indices = select_record_indices(
         records,
         record_filter=record_filter,
@@ -1023,11 +1081,12 @@ def _parity_output_paths(out_dir):
     }
 
 
-def _prepare_parity_manifest(records_dir, out_dir, *, max_tokens=cfg.MAX_TOKENS):
+def _compute_parity_manifest(records_dir, *, max_tokens=cfg.MAX_TOKENS):
     records_dir = Path(records_dir)
-    paths = _parity_output_paths(out_dir)
     probe_records = _load_records(records_dir / "probes.jsonl")
     val_records = _load_records(records_dir / "cradle_val.jsonl")
+    if len(probe_records) != 100:
+        raise ValueError(f"parity gate requires 100 frozen probes, found {len(probe_records)}")
     hf_tokenizer = load_hf_tokenizer()
     vllm_tokenizer = load_tokenizer(cfg.MODEL, model_revision=cfg.MODEL_REVISION)
     clean_indices = clean_filter_indices(val_records, cfg.VAL_SPLIT)
@@ -1043,6 +1102,8 @@ def _prepare_parity_manifest(records_dir, out_dir, *, max_tokens=cfg.MAX_TOKENS)
         seed=cfg.PARITY_SEED,
         forced_val_indices=forced,
     )
+    if len(selection["probe_indices"]) != 100 or len(selection["val_indices"]) != cfg.PARITY_N_VAL:
+        raise ValueError("parity selection did not produce 100 probes + 250 val rows")
     manifest = _manifest_payload(probe_records, val_records, selection)
     combined = _combined_records(probe_records, val_records, manifest)
     hf_ids = _render_token_ids(hf_tokenizer, combined, max_tokens=max_tokens)
@@ -1062,6 +1123,8 @@ def _prepare_parity_manifest(records_dir, out_dir, *, max_tokens=cfg.MAX_TOKENS)
         "token_ids_match": len(mismatches) == 0 and len(hf_ids) == len(combined),
         "mismatches": mismatches,
         "n_rows": len(combined),
+        "n_probes": len(selection["probe_indices"]),
+        "n_val": len(selection["val_indices"]),
         "n_truncated": int(
             sum(
                 _prompt_is_truncated(hf_tokenizer, record, max_tokens=max_tokens)
@@ -1074,27 +1137,39 @@ def _prepare_parity_manifest(records_dir, out_dir, *, max_tokens=cfg.MAX_TOKENS)
         ),
     }
     manifest["token_render"] = token_render
+    return manifest, combined, hf_ids, vllm_ids, token_render, hf_tokenizer, vllm_tokenizer
+
+
+def _write_parity_manifest_files(paths, manifest, token_render):
     _atomic_write_json(paths["manifest"], manifest)
     _atomic_write_json(paths["render"], token_render)
-    return manifest, combined, hf_ids, vllm_ids, token_render, hf_tokenizer, vllm_tokenizer
+
+
+def _parity_failure_report(paths, failures, **extra):
+    report = {
+        "pass": False,
+        "created_utc": cfg.utc_now(),
+        "stage": extra.pop("stage", "compare"),
+        "failures": list(failures),
+        **extra,
+    }
+    _write_parity_report(paths["report"], report)
+    return report
 
 
 def _parity_stage_vllm(args):
     paths = _parity_output_paths(args.out_dir)
-    _manifest, combined, _hf_ids, vllm_ids, token_render, _, vllm_tokenizer = (
-        _prepare_parity_manifest(args.records_dir, args.out_dir, max_tokens=args.max_tokens)
+    manifest, combined, _hf_ids, vllm_ids, token_render, _, vllm_tokenizer = (
+        _compute_parity_manifest(args.records_dir, max_tokens=args.max_tokens)
     )
+    _write_parity_manifest_files(paths, manifest, token_render)
     if not token_render["token_ids_match"]:
-        _write_parity_report(
-            paths["report"],
-            {
-                "pass": False,
-                "stage": "vllm",
-                "failures": ["rendered prompt token ids differ between HF and vLLM tokenizers"],
-                "token_render": token_render,
-            },
+        return _parity_failure_report(
+            paths,
+            ["rendered prompt token ids differ between HF and vLLM tokenizers"],
+            stage="vllm",
+            token_render=token_render,
         )
-        raise SystemExit(2)
     sent_prompts = []
 
     def record_request(request):
@@ -1133,17 +1208,13 @@ def _parity_stage_vllm(args):
         left == right for left, right in zip(sent_prompts, vllm_ids, strict=True)
     )
     if not sent_match:
-        _write_parity_report(
-            paths["report"],
-            {
-                "pass": False,
-                "stage": "vllm",
-                "failures": ["sent vLLM prompt ids differ from rendered HF/vLLM token ids"],
-                "sent_prompt_count": len(sent_prompts),
-                "expected_count": len(vllm_ids),
-            },
+        return _parity_failure_report(
+            paths,
+            ["sent vLLM prompt ids differ from rendered HF/vLLM token ids"],
+            stage="vllm",
+            sent_prompt_count=len(sent_prompts),
+            expected_count=len(vllm_ids),
         )
-        raise SystemExit(2)
     record_ids = [str(record.get("id", index)) for index, record in enumerate(combined)]
     metadata = {
         "format_version": 1,
@@ -1171,15 +1242,15 @@ def _parity_stage_vllm(args):
         },
     )
     return {
-        "stage": "vllm",
         "pass": True,
+        "stage": "vllm",
         "n_rows": len(combined),
         "layers": [int(item) for item in layers],
         "vllm_npz": str(paths["vllm"]),
     }
 
 
-def _load_vllm_parity(paths, expected_n):
+def _load_vllm_parity(paths, expected_n, expected_record_ids):
     vllm_path = paths["vllm"]
     meta_path = paths["vllm_meta"]
     if not vllm_path.is_file() or not meta_path.is_file():
@@ -1189,22 +1260,72 @@ def _load_vllm_parity(paths, expected_n):
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     if meta.get("feature_sha256") != cfg.sha256_file(vllm_path):
         raise ValueError("vLLM parity npz hash mismatch")
+    if meta.get("record_ids") != list(expected_record_ids):
+        raise ValueError("vLLM parity record ids do not align with manifest")
     with np.load(vllm_path, allow_pickle=False) as data:
         hidden = data["hidden"]
         layers = np.asarray(data["layers"], dtype=np.int64).reshape(-1)
         record_indices = np.asarray(data["record_indices"], dtype=np.int64).reshape(-1)
         npz_meta = json.loads(str(data["meta_json"].item())) if "meta_json" in data.files else {}
-    if hidden.shape[0] != expected_n or record_indices.tolist() != list(range(expected_n)):
+    if hidden.ndim != 3 or hidden.shape[0] != expected_n or hidden.shape[2] < 1:
+        raise ValueError("vLLM parity hidden shape mismatch")
+    if not np.all(np.isfinite(hidden)):
+        raise ValueError("vLLM parity hidden contains non-finite values")
+    if record_indices.tolist() != list(range(expected_n)):
         raise ValueError("vLLM parity rows do not align with manifest")
-    if layers.tolist() != list(cfg.PRODUCTION_EXTRACTION_LAYERS):
-        raise ValueError(
-            f"vLLM parity layers {layers.tolist()} != production {list(cfg.PRODUCTION_EXTRACTION_LAYERS)}"
-        )
-    if npz_meta.get("extraction_backend") != EXTRACTION_BACKEND:
-        raise ValueError("vLLM parity features have wrong extraction_backend")
-    if meta.get("layers") != layers.tolist():
+    expected_layers = list(cfg.PRODUCTION_EXTRACTION_LAYERS)
+    if layers.tolist() != expected_layers:
+        raise ValueError(f"vLLM parity layers {layers.tolist()} != production {expected_layers}")
+    if meta.get("layers") != expected_layers:
         raise ValueError("vLLM parity sidecar layers mismatch")
+    provenance = {
+        "model": cfg.MODEL,
+        "adapter": cfg.ADAPTER,
+        "model_revision": cfg.MODEL_REVISION,
+        "adapter_revision": cfg.ADAPTER_REVISION,
+        "max_tokens": cfg.MAX_TOKENS,
+        "format_version": 1,
+        "extraction_backend": EXTRACTION_BACKEND,
+    }
+    for key, expected in provenance.items():
+        if npz_meta.get(key) != expected:
+            raise ValueError(f"vLLM parity metadata {key} {npz_meta.get(key)!r} != {expected!r}")
+    if npz_meta.get("layers") != expected_layers:
+        raise ValueError("vLLM parity metadata layers mismatch")
+    record_ids_sha = cfg.sha256_bytes(json.dumps(list(expected_record_ids)).encode("utf-8"))
+    if npz_meta.get("record_ids_sha256") != record_ids_sha:
+        raise ValueError("vLLM parity metadata record_ids_sha256 mismatch")
     return hidden, layers, meta
+
+
+def _validate_parity_artifact(artifact_path):
+    from src.crisis.probe import ProbeArtifact
+
+    artifact = ProbeArtifact.load(artifact_path)
+    errors = []
+    meta = artifact.meta if isinstance(artifact.meta, dict) else {}
+    checks = {
+        "model": cfg.MODEL,
+        "adapter": cfg.ADAPTER,
+        "model_revision": cfg.MODEL_REVISION,
+        "adapter_revision": cfg.ADAPTER_REVISION,
+        "max_tokens": cfg.MAX_TOKENS,
+        "layer": cfg.BASELINE_LAYER,
+    }
+    for key, expected in checks.items():
+        actual = artifact.layer if key == "layer" else meta.get(key)
+        if actual != expected:
+            errors.append(f"tracked classifier {key} {actual!r} != {expected!r}")
+    if abs(float(artifact.threshold) - cfg.BASELINE_THRESHOLD) > 1e-12:
+        errors.append(
+            f"tracked classifier threshold {artifact.threshold} != {cfg.BASELINE_THRESHOLD}"
+        )
+    expected_layers = list(cfg.PRODUCTION_EXTRACTION_LAYERS)
+    if meta.get("extraction_layers") != expected_layers:
+        errors.append(
+            f"tracked classifier extraction_layers {meta.get('extraction_layers')!r} != {expected_layers!r}"
+        )
+    return artifact, errors
 
 
 def _parity_stage_compare(args):
@@ -1212,30 +1333,49 @@ def _parity_stage_compare(args):
     if not paths["manifest"].is_file():
         raise ValueError("parity manifest missing; run stage='vllm' first")
     saved_manifest = json.loads(paths["manifest"].read_text(encoding="utf-8"))
-    manifest, combined, hf_ids, _vllm_ids, token_render, hf_tokenizer, _ = _prepare_parity_manifest(
-        args.records_dir, args.out_dir, max_tokens=args.max_tokens
+    manifest, combined, hf_ids, vllm_ids, token_render, hf_tokenizer, _ = _compute_parity_manifest(
+        args.records_dir, max_tokens=args.max_tokens
     )
-    # _prepare_parity_manifest rewrites manifest; verify it matches the saved one.
-    saved_selection = saved_manifest.get("selection")
-    if saved_selection != manifest.get("selection"):
-        raise ValueError("parity manifest selection changed between vllm and HF stages")
-    saved_token = saved_manifest.get("token_render", {})
-    if saved_token.get("hf_ids_sha256") != token_render.get("hf_ids_sha256"):
-        raise ValueError("parity HF token ids changed between vllm and HF stages")
-    if saved_token.get("vllm_ids_sha256") != token_render.get("vllm_ids_sha256"):
-        raise ValueError("parity vLLM token ids changed between vllm and HF stages")
     failures = []
+    if saved_manifest != manifest:
+        failures.append(
+            "saved parity manifest/token-render differs from current deterministic manifest"
+        )
     if not token_render["token_ids_match"]:
         failures.append("rendered prompt token ids differ between HF and vLLM tokenizers")
-    vllm_hidden, vllm_layers, vllm_meta = _load_vllm_parity(paths, len(combined))
+    if failures:
+        return _parity_failure_report(paths, failures, stage="compare", token_render=token_render)
     record_ids = [str(record.get("id", index)) for index, record in enumerate(combined)]
-    if vllm_meta.get("record_ids") != record_ids:
-        failures.append("vLLM parity record ids do not align with manifest")
+    try:
+        vllm_hidden, vllm_layers, vllm_meta = _load_vllm_parity(paths, len(combined), record_ids)
+    except ValueError as exc:
+        return _parity_failure_report(paths, [str(exc)], stage="compare", token_render=token_render)
+    if vllm_meta.get("sent_matches_rendered") is not True:
+        failures.append("vLLM stage recorded sent prompt mismatch")
+    if vllm_meta.get("sent_prompt_count") != len(combined):
+        failures.append("vLLM stage sent prompt count does not match manifest")
+    if vllm_meta.get("sent_prompt_ids_sha256") != _ids_sha256(vllm_ids):
+        failures.append("vLLM stage sent prompt ids hash does not match rendered ids")
+    artifact_path = Path(args.probe_artifact)
+    try:
+        artifact, artifact_errors = _validate_parity_artifact(artifact_path)
+    except (OSError, ValueError) as exc:
+        return _parity_failure_report(
+            paths,
+            [f"invalid tracked classifier artifact: {exc}"],
+            stage="compare",
+            token_render=token_render,
+        )
+    failures.extend(artifact_errors)
+    if failures:
+        return _parity_failure_report(paths, failures, stage="compare", token_render=token_render)
 
     bundle = load_peft_backbone(args.device)
     pad_id = hf_tokenizer.pad_token_id
     if pad_id is None:
-        raise ValueError("tokenizer has no pad_token_id")
+        return _parity_failure_report(
+            paths, ["tokenizer has no pad_token_id"], stage="compare", token_render=token_render
+        )
     versions = dict(bundle["versions"])
     extraction_meta = {
         "model": cfg.MODEL,
@@ -1299,23 +1439,11 @@ def _parity_stage_compare(args):
     hf_prod = hf_batched[:, vllm_indices, :]
     vector_hf_vllm = vector_parity_metrics(hf_prod, vllm_hidden, layers=vllm_indices)
     vector_batch = vector_parity_metrics(hf_batch1, hf_batched, layers=list(cfg.ALL_LAYER_IDS))
+    failures = []
     if not vector_hf_vllm["pass"]:
         failures.append("HF-vs-vLLM production-layer vector parity failed")
     if not vector_batch["pass"]:
         failures.append("HF batch-1 vs length-bucketed-batch vector parity failed")
-
-    from src.crisis.probe import ProbeArtifact
-
-    artifact_path = Path(args.probe_artifact)
-    artifact = ProbeArtifact.load(artifact_path)
-    if artifact.layer != cfg.BASELINE_LAYER:
-        failures.append(
-            f"tracked classifier layer {artifact.layer} != baseline layer {cfg.BASELINE_LAYER}"
-        )
-    if abs(float(artifact.threshold) - cfg.BASELINE_THRESHOLD) > 1e-12:
-        failures.append(
-            f"tracked classifier threshold {artifact.threshold} != {cfg.BASELINE_THRESHOLD}"
-        )
     layer20_index = list(cfg.ALL_LAYER_IDS).index(cfg.BASELINE_LAYER)
     vllm_layer20_index = vllm_layers.tolist().index(cfg.BASELINE_LAYER)
     hf_probs = artifact.predict_proba(hf_batched[:, layer20_index, :].astype(np.float32))
@@ -1331,7 +1459,6 @@ def _parity_stage_compare(args):
     )
     if not classifier_parity["pass"]:
         failures.append("layer-20 tracked classifier parity failed")
-
     unverified = [
         layer for layer in cfg.ALL_LAYER_IDS if layer not in cfg.PRODUCTION_EXTRACTION_LAYERS
     ]
@@ -1351,7 +1478,7 @@ def _parity_stage_compare(args):
             "vllm_sent_matches_rendered": vllm_meta.get("sent_matches_rendered"),
         },
         "vector_parity_hf_vllm": {
-            "checked_layers": list(cfg.PRODUCTION_EXTRACTION_LAYERS),
+            "checked_layers": vllm_indices,
             "unverified_layers": unverified,
             **vector_hf_vllm,
         },
@@ -1404,7 +1531,7 @@ def _cmd_extract(args):
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     records_dir = Path(args.records_dir)
-    layers = require_layers(args.layers)
+    layers = parse_layers_spec(args.layers)
     tokenizer = load_hf_tokenizer()
     bundle = load_peft_backbone(args.device)
     versions = bundle["versions"]
@@ -1471,7 +1598,7 @@ def _build_parser():
     )
     parser.add_argument("--mode", choices=["extract", "parity"], default="extract")
     parser.add_argument("--records-dir", default=str(cfg.RECORDS_DIR))
-    parser.add_argument("--out-dir", default=str(DEFAULT_EXTRACT_OUT))
+    parser.add_argument("--out-dir", default=None)
     parser.add_argument("--datasets", default="cradle_train,cradle_val,cradle_test,probes")
     parser.add_argument("--record-filter", choices=["auto", "clean", "all"], default="auto")
     parser.add_argument("--layers", default=",".join(str(i) for i in cfg.ALL_LAYER_IDS))
@@ -1493,9 +1620,17 @@ def _build_parser():
     return parser
 
 
+def resolve_out_dir(mode, out_dir=None):
+    """Resolve mode-dependent default output directory."""
+    if out_dir is not None:
+        return str(out_dir)
+    return str(DEFAULT_PARITY_OUT if mode == "parity" else DEFAULT_EXTRACT_OUT)
+
+
 def main(argv=None):
     parser = _build_parser()
     args = parser.parse_args(argv)
+    args.out_dir = resolve_out_dir(args.mode, args.out_dir)
     if args.mode == "extract":
         _cmd_extract(args)
         return 0

@@ -1,4 +1,4 @@
-.PHONY: init setup test style check ci ingest serve model-server model-server-24g eval-rag frontend judge judge-v2 report-v2 evals-v2 compare-v2 judge-eval fetch-rag-contexts probe-data crisis-data crisis-extract crisis-train crisis-eval model-server-crisis phase4-bakeoff phase4-extract phase4-parity clean
+.PHONY: init setup test style check ci ingest serve model-server model-server-24g eval-rag frontend judge judge-v2 report-v2 evals-v2 compare-v2 judge-eval fetch-rag-contexts probe-data crisis-data crisis-extract crisis-train crisis-eval model-server-crisis phase4-bakeoff phase4-vllm-extract phase4-extract phase4-parity clean
 
 init: ## check system prereqs (Ubuntu only) and install what's missing: python3.11+, uv
 	grep -qi ubuntu /etc/os-release || (echo "make init supports Ubuntu only" && exit 1)
@@ -144,6 +144,8 @@ model-server-crisis: ## F029: single-load DPO model server on :8000 with online 
 
 PHASE4_DATA_DIR ?= data/crisis/phase4
 PHASE4_FEATURES_DIR ?= $(PHASE4_DATA_DIR)/features
+PHASE4_VLLM_FEATURES_DIR ?= $(PHASE4_DATA_DIR)/vllm_features
+PHASE4_BAKEOFF_FEATURES_DIR ?= data/crisis/features
 PHASE4_PARITY_DIR ?= $(PHASE4_DATA_DIR)/parity
 PHASE4_PARITY_STAGE ?= all
 PHASE4_RECORDS_DIR ?= data/crisis/processed
@@ -152,13 +154,17 @@ PHASE4_LIMIT ?= 0
 PHASE4_RESUME ?= 1
 
 phase4-bakeoff: ## Phase 4 P0a: reproduce layer-20 baseline (hard gate) + pre-lock val bake-off
-	uv run --group crisis --group phase4 python -m src.crisis.phase4_baselines --mode all --records-dir $(PHASE4_RECORDS_DIR) --out-dir $(PHASE4_DATA_DIR)
+	uv run --group crisis --group phase4 python -m src.crisis.phase4_baselines --mode all --features-dir $(PHASE4_BAKEOFF_FEATURES_DIR) --records-dir $(PHASE4_RECORDS_DIR) --out-dir $(PHASE4_DATA_DIR)
+
+phase4-vllm-extract: ## Phase 4 fallback: re-extract current 8-layer vLLM baseline features into data/crisis/phase4/vllm_features (needs model-server-crisis)
+	uv run --group crisis python -m src.crisis.features --datasets cradle_train,cradle_val --records-dir $(PHASE4_RECORDS_DIR) --out-dir $(PHASE4_VLLM_FEATURES_DIR) --layers $(CRISIS_LAYERS) --record-filter clean --max-tokens 1024 --vllm-url $(CRISIS_VLLM_URL) --model $(CRISIS_SERVED_MODEL) --tokenizer $(CRISIS_TOKENIZER) --hidden-dir $(CRISIS_HIDDEN_DIR) $(if $(CRISIS_MODEL_REV),--model-revision $(CRISIS_MODEL_REV)) $(if $(CRISIS_ADAPTER_REV),--adapter-revision $(CRISIS_ADAPTER_REV))
+	uv run --group crisis python -m src.crisis.features --datasets cradle_test,probes --records-dir $(PHASE4_RECORDS_DIR) --out-dir $(PHASE4_VLLM_FEATURES_DIR) --layers $(CRISIS_LAYERS) --record-filter all --max-tokens 1024 --vllm-url $(CRISIS_VLLM_URL) --model $(CRISIS_SERVED_MODEL) --tokenizer $(CRISIS_TOKENIZER) --hidden-dir $(CRISIS_HIDDEN_DIR) $(if $(CRISIS_MODEL_REV),--model-revision $(CRISIS_MODEL_REV)) $(if $(CRISIS_ADAPTER_REV),--adapter-revision $(CRISIS_ADAPTER_REV))
 
 phase4-extract: ## Phase 4 P0b/P1: offline HF/PEFT research extraction (all layers 0..28)
 	uv run --group crisis --group phase4 python -m src.crisis.phase4_extract --mode extract --datasets $(PHASE4_DATASETS) --records-dir $(PHASE4_RECORDS_DIR) --out-dir $(PHASE4_FEATURES_DIR) --limit $(PHASE4_LIMIT) $(if $(filter 0,$(PHASE4_RESUME)),--no-resume)
 
-phase4-parity: ## Phase 4 P0b: HF/PEFT vs vLLM parity gate (PARITY_STAGE=vllm then compare)
-	uv run --group crisis --group phase4 python -m src.crisis.phase4_extract --mode parity --stage $(PHASE4_PARITY_STAGE) --records-dir $(PHASE4_RECORDS_DIR) --out-dir $(PHASE4_PARITY_DIR) --probe-artifact eval/crisis_probe/probe.npz
+phase4-parity: ## Phase 4 P0b: HF/PEFT vs vLLM parity gate (PHASE4_PARITY_STAGE=vllm while server up, then compare server down)
+	uv run --group crisis --group phase4 python -m src.crisis.phase4_extract --mode parity --stage $(PHASE4_PARITY_STAGE) --records-dir $(PHASE4_RECORDS_DIR) --out-dir $(PHASE4_PARITY_DIR) --vllm-url $(CRISIS_VLLM_URL) --vllm-model $(CRISIS_SERVED_MODEL) --hidden-dir $(CRISIS_HIDDEN_DIR) --probe-artifact eval/crisis_probe/probe.npz
 
 clean: ## remove build artifacts, caches, chroma index
 	rm -rf __pycache__ .pytest_cache .ruff_cache chroma/

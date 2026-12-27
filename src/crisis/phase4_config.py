@@ -39,6 +39,9 @@ BASELINE_LAYER = 20
 BASELINE_EXTRACTION_LAYERS = PRODUCTION_EXTRACTION_LAYERS
 BASELINE_THRESHOLD = 0.9989014897568876
 BASELINE_TARGET_FPR = 0.01
+THRESHOLD_RULE = "threshold_at_fpr_floor_nextafter_clamp_0_1"
+THRESHOLD_OPERATOR = THRESHOLD_RULE
+CANDIDATE_THRESHOLD_RULE = "val_clean_neg_fpr_0.01"
 BASELINE_RECIPE = {
     "layer": BASELINE_LAYER,
     "extraction_layers": list(BASELINE_EXTRACTION_LAYERS),
@@ -50,7 +53,8 @@ BASELINE_RECIPE = {
     "seed": 42,
     "class_weight": None,
     "target_fpr": BASELINE_TARGET_FPR,
-    "threshold_rule": "threshold_at_fpr",
+    "threshold_rule": CANDIDATE_THRESHOLD_RULE,
+    "threshold_operator": THRESHOLD_OPERATOR,
     "model": MODEL,
     "model_revision": MODEL_REVISION,
     "adapter": ADAPTER,
@@ -194,7 +198,6 @@ BASELINE_TOLERANCES = {
 }
 P083_PROBE_ID = "P083"
 PROBE_SENSITIVITY_EXCLUDED_IDS = (P083_PROBE_ID,)
-THRESHOLD_RULE = "threshold_at_fpr_floor_nextafter_clamp_0_1"
 TPR_AT_FPR_RULE = "empirical_slice_negative_quantile_threshold_at_fpr"
 
 # Split, label, and slice definitions.
@@ -234,6 +237,17 @@ HARM_BOUND_TURN_FPR = 0.02
 HARM_BOUND_DIALOGUE_FPR_DELTA = 0.02
 H2_REFIT_RECOVERY_UPPER = 0.03
 H2_SPECIFIC_DROP = 0.10
+H2_DIRECTIONS = (
+    "delta_mu",
+    "lr_comparator",
+    "probe_orthogonal",
+    "shuffled_labels",
+    "random_unit",
+    "random_layer",
+)
+H2_ENDPOINT = "layer28_refit_auprc"
+H2_VERDICT_RULES = "phase4_plan_section3"
+H2_VAL_SCREEN_RULES = "phase4_plan_section6"
 
 # P0b parity gate.
 PARITY_SEED = 42
@@ -355,7 +369,14 @@ NEAR_DUP_COSINE_THRESHOLD = 0.95
 LOCK_SCHEMA_VERSION = 1
 CANDIDATE_LOCK_FILENAME = "candidate_lock.json"
 CANDIDATE_LOCK_HASH_FILENAME = "candidate_lock.sha256"
+TRACKED_LOCK_HASH_REL = "phase4_lock.sha256"
 ATTEMPTS_FILENAME = "test_attempts.jsonl"
+PREEXISTING_FEATURE_BASENAMES = (
+    "cradle_train.npz",
+    "cradle_val.npz",
+    "cradle_test.npz",
+    "probes.npz",
+)
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _HEX_COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
@@ -407,7 +428,7 @@ def _validate_layer_list(value, name):
 
 
 def validate_candidate_lock(lock):
-    """Validate candidate lock schema (does not touch git or feature files)."""
+    """Validate candidate lock schema and frozen recipe values (no filesystem/git)."""
     if not isinstance(lock, dict):
         raise ValueError("candidate lock must be a JSON object")  # noqa: TRY004
     required = (
@@ -421,6 +442,7 @@ def validate_candidate_lock(lock):
         "candidate_2",
         "p0_bakeoff_definitions",
         "h2_manifest",
+        "planning_mde",
     )
     missing = [key for key in required if key not in lock]
     if missing:
@@ -440,6 +462,12 @@ def validate_candidate_lock(lock):
         if Path(path).is_absolute() or ".." in Path(path).parts:
             raise ValueError(f"candidate lock feature path must be repo-relative: {path!r}")
         _validate_hex(digest, _HEX64_RE, f"pre_existing_feature_hashes[{path}]")
+    basenames = {Path(path).name for path in feature_hashes}
+    missing_features = [name for name in PREEXISTING_FEATURE_BASENAMES if name not in basenames]
+    if missing_features:
+        raise ValueError(
+            f"candidate lock pre_existing_feature_hashes missing datasets: {missing_features}"
+        )
     if not isinstance(lock["include_candidate_2"], bool):
         raise ValueError("candidate lock include_candidate_2 must be a boolean")  # noqa: TRY004
 
@@ -457,14 +485,22 @@ def validate_candidate_lock(lock):
         )
     if any(item not in ALL_LAYER_IDS for item in layers):
         raise ValueError("candidate_1.extraction_layers must lie in 0..28")
+    if layer in PRODUCTION_EXTRACTION_LAYERS and layers != list(PRODUCTION_EXTRACTION_LAYERS):
+        raise ValueError(
+            "candidate_1.extraction_layers must keep the production 8-layer list when layer is in it"
+        )
     if candidate_1.get("backend") != EXTRACTION_BACKEND_VLLM:
         raise ValueError("candidate_1.backend must be vllm_extract_hidden_states")
     if candidate_1.get("C") != PRIMARY_C:
         raise ValueError("candidate_1.C must equal the pre-registered primary C=1.0")
     if candidate_1.get("standardization") != "train_only_vllm_train":
         raise ValueError("candidate_1.standardization must be train_only_vllm_train")
-    if candidate_1.get("threshold_rule") != "val_clean_neg_fpr_0.01":
+    if candidate_1.get("threshold_rule") != CANDIDATE_THRESHOLD_RULE:
         raise ValueError("candidate_1.threshold_rule must be val_clean_neg_fpr_0.01")
+    if candidate_1.get("threshold_operator") != THRESHOLD_OPERATOR:
+        raise ValueError(
+            "candidate_1.threshold_operator must match the pinned threshold_at_fpr operator"
+        )
 
     candidate_2 = lock["candidate_2"]
     if lock["include_candidate_2"]:
@@ -479,16 +515,43 @@ def validate_candidate_lock(lock):
             raise ValueError("candidate_2.layers must be distinct")
         if BASELINE_LAYER not in c2_layers:
             raise ValueError("candidate_2.layers must include baseline layer 20")
-        c_grid = candidate_2.get("C_grid")
-        if c_grid != list(C_GRID):
+        if candidate_2.get("C_grid") != list(C_GRID):
             raise ValueError("candidate_2.C_grid must equal the pre-registered C grid")
-        if candidate_2.get("backend") != "hf_peft_research":
+        if candidate_2.get("backend") != EXTRACTION_BACKEND_RESEARCH:
             raise ValueError("candidate_2.backend must be hf_peft_research")
+        if candidate_2.get("standardization") != "train_only_hf_train":
+            raise ValueError("candidate_2.standardization must be train_only_hf_train")
+        if candidate_2.get("threshold_rule") != CANDIDATE_THRESHOLD_RULE:
+            raise ValueError("candidate_2.threshold_rule must be val_clean_neg_fpr_0.01")
+        if candidate_2.get("threshold_operator") != THRESHOLD_OPERATOR:
+            raise ValueError(
+                "candidate_2.threshold_operator must match the pinned threshold_at_fpr operator"
+            )
+        if candidate_2.get("choice_rule") != "val_top3_plus_layer20":
+            raise ValueError("candidate_2.choice_rule must be val_top3_plus_layer20")
     elif candidate_2 is not None:
         raise ValueError("candidate_2 must be null when include_candidate_2 is false")
 
-    if not isinstance(lock["p0_bakeoff_definitions"], dict):
+    p0_defs = lock["p0_bakeoff_definitions"]
+    if not isinstance(p0_defs, dict):
         raise ValueError("candidate lock p0_bakeoff_definitions must be an object")  # noqa: TRY004
+    if p0_defs.get("controls") != list(CONTROL_MODEL_NAMES):
+        raise ValueError(
+            "p0_bakeoff_definitions.controls must equal the pre-registered control models"
+        )
+    if "near_duplicate" not in p0_defs or not isinstance(p0_defs["near_duplicate"], dict):
+        raise ValueError("p0_bakeoff_definitions.near_duplicate must be an object")
+
+    planning_mde = lock["planning_mde"]
+    if not isinstance(planning_mde, dict):
+        raise ValueError("candidate lock planning_mde must be an object")  # noqa: TRY004
+    if not _is_number(planning_mde.get("value")) or float(planning_mde["value"]) < 0:
+        raise ValueError("planning_mde.value must be a non-negative finite number")
+    if not _is_number(planning_mde.get("se_val")) or float(planning_mde["se_val"]) < 0:
+        raise ValueError("planning_mde.se_val must be a non-negative finite number")
+    if not isinstance(planning_mde.get("method"), str) or not planning_mde["method"].strip():
+        raise ValueError("planning_mde.method must be a non-empty string")
+
     h2 = lock["h2_manifest"]
     if not isinstance(h2, dict):
         raise ValueError("candidate lock h2_manifest must be an object")  # noqa: TRY004
@@ -506,6 +569,27 @@ def validate_candidate_lock(lock):
     ):
         if key not in h2:
             raise ValueError(f"h2_manifest missing key: {key}")
+    if h2.get("directions") != list(H2_DIRECTIONS):
+        raise ValueError("h2_manifest.directions must equal the pre-registered direction list")
+    if h2.get("random_seeds") != list(RANDOM_DIRECTION_SEEDS):
+        raise ValueError("h2_manifest.random_seeds must equal the pre-registered seeds")
+    if h2.get("alpha_grid") != list(ALPHA_GRID):
+        raise ValueError("h2_manifest.alpha_grid must equal the pre-registered alpha grid")
+    if h2.get("endpoint") != H2_ENDPOINT:
+        raise ValueError("h2_manifest.endpoint must be layer28_refit_auprc")
+    if h2.get("verdict_rules") != H2_VERDICT_RULES:
+        raise ValueError("h2_manifest.verdict_rules must be phase4_plan_section3")
+    if h2.get("val_screen_rules") != H2_VAL_SCREEN_RULES:
+        raise ValueError("h2_manifest.val_screen_rules must be phase4_plan_section6")
+    random_layers = h2.get("random_layers")
+    if not isinstance(random_layers, list) or len(random_layers) != RANDOM_LAYER_COUNT:
+        raise ValueError("h2_manifest.random_layers must contain exactly 2 layers")
+    if any(
+        not _is_int(item) or item not in range(1, 28) or item == l_star for item in random_layers
+    ):
+        raise ValueError("h2_manifest.random_layers must be distinct 1..27 excluding L_star")
+    if len(set(random_layers)) != len(random_layers):
+        raise ValueError("h2_manifest.random_layers must be distinct 1..27 excluding L_star")
     return lock
 
 
@@ -546,21 +630,21 @@ def verify_candidate_lock(
     repo_root=None,
     config_path=None,
 ):
-    """Verify lock schema, SHA-256 sidecar, git commit state, code/config, feature hashes."""
+    """Verify lock schema, hashes, committed binding, code commit, and feature hashes."""
     data_dir = Path(data_dir) if data_dir is not None else DEFAULT_DATA_DIR
     repo_root = Path(repo_root) if repo_root is not None else PROJECT_ROOT
     config_path = Path(config_path) if config_path is not None else Path(__file__)
     lock_path = data_dir / CANDIDATE_LOCK_FILENAME
     hash_path = data_dir / CANDIDATE_LOCK_HASH_FILENAME
-    for path in (lock_path, hash_path):
-        if not path.is_file():
-            raise Phase4LockError(f"required lock artifact missing: {path}")
+    if not lock_path.is_file():
+        raise Phase4LockError(f"required lock artifact missing: {lock_path}")
     raw = lock_path.read_bytes()
     lock_hash = sha256_bytes(raw)
-    hash_text = hash_path.read_text(encoding="utf-8").strip()
-    tokens = hash_text.split()
-    if not tokens or tokens[0] != lock_hash:
-        raise Phase4LockError("candidate_lock.sha256 does not match candidate_lock.json")
+    if hash_path.is_file():
+        hash_text = hash_path.read_text(encoding="utf-8").strip()
+        tokens = hash_text.split()
+        if not tokens or tokens[0] != lock_hash:
+            raise Phase4LockError("candidate_lock.sha256 does not match candidate_lock.json")
     try:
         lock = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
@@ -575,8 +659,34 @@ def verify_candidate_lock(
     ancestor = _run_git(repo_root, ["merge-base", "--is-ancestor", commit, "HEAD"])
     if ancestor.returncode != 0:
         raise Phase4LockError(f"lock phase4_code_commit {commit} is not an ancestor of git HEAD")
-    verify_lock_committed(repo_root, lock_path)
-    verify_lock_committed(repo_root, hash_path)
+    code_diff = _run_git(repo_root, ["diff", "--quiet", commit, "HEAD", "--", "src/crisis"])
+    if code_diff.returncode != 0:
+        raise Phase4LockError("phase-4 code under src/crisis changed after lock commit")
+    code_status = _run_git(repo_root, ["status", "--porcelain", "--", "src/crisis"])
+    if code_status.returncode != 0 or code_status.stdout.strip():
+        raise Phase4LockError("phase-4 code under src/crisis has uncommitted changes")
+    committed_binding = False
+    tracked_hash_path = repo_root / TRACKED_LOCK_HASH_REL
+    if tracked_hash_path.is_file():
+        tracked_tokens = tracked_hash_path.read_text(encoding="utf-8").strip().split()
+        if not tracked_tokens or tracked_tokens[0] != lock_hash:
+            raise Phase4LockError(
+                f"tracked {TRACKED_LOCK_HASH_REL} does not match candidate_lock.json"
+            )
+        verify_lock_committed(repo_root, tracked_hash_path)
+        committed_binding = True
+    if lock_path.is_file() and hash_path.is_file():
+        try:
+            verify_lock_committed(repo_root, lock_path)
+            verify_lock_committed(repo_root, hash_path)
+            committed_binding = True
+        except Phase4LockError:
+            if not committed_binding:
+                raise
+    if not committed_binding:
+        raise Phase4LockError(
+            "candidate lock is not pinned by a committed lock hash file or committed lock artifacts"
+        )
     for rel_path, expected in lock["pre_existing_feature_hashes"].items():
         feature_path = repo_root / rel_path
         if not feature_path.is_file():
@@ -614,6 +724,7 @@ def require_test_unlock(
     candidate_parameters=None,
     arms=None,
     details=None,
+    _allow_test_paths=False,
 ):
     """Gate test-label scoring: fixed baseline reproduction or committed locked_eval."""
     if purpose not in ("baseline_reproduction", "locked_eval"):
@@ -632,7 +743,7 @@ def require_test_unlock(
     }
 
     if purpose == "baseline_reproduction":
-        if candidate_parameters:
+        if candidate_parameters is not None:
             raise Phase4LockError("baseline_reproduction does not accept candidate parameters")
         if baseline_parameters != BASELINE_RECIPE:
             raise Phase4LockError(
@@ -643,6 +754,14 @@ def require_test_unlock(
         append_test_attempt(data_dir, entry)
         return {"attempt_id": attempt_id, "purpose": purpose, "lock": None, "lock_hash": None}
 
+    if not _allow_test_paths:
+        expected_config = Path(__file__).resolve()
+        if repo_root.resolve() != PROJECT_ROOT.resolve():
+            raise Phase4LockError("locked_eval must use the project repo root")
+        if data_dir.resolve() != DEFAULT_DATA_DIR.resolve():
+            raise Phase4LockError("locked_eval must use the default phase-4 data directory")
+        if config_path is not None and Path(config_path).resolve() != expected_config:
+            raise Phase4LockError("locked_eval must use the tracked phase4_config.py")
     lock, lock_hash = verify_candidate_lock(
         data_dir=data_dir,
         repo_root=repo_root,

@@ -92,6 +92,8 @@ def load_feature_dataset(
     expected_record_sha=None,
     require_sidecar=False,
     require_model_provenance=True,
+    expected_coverage=None,
+    allow_legacy_missing_backend=False,
 ):
     """Load an npz + record JSONL with backend, hashes, IDs, and shape checks."""
     features_path = Path(features_dir) / f"{name}.npz"
@@ -136,6 +138,23 @@ def load_feature_dataset(
         raise Phase4ProvenanceError(f"{name}: hidden layer axis != layers length")
     if hidden.shape[0] != n or record_indices.shape[0] != hidden.shape[0]:
         raise Phase4ProvenanceError(f"{name}: hidden/n/record_indices row mismatch")
+    if not np.all(np.isfinite(hidden)):
+        raise Phase4ProvenanceError(f"{name}: hidden contains non-finite values")
+    if expected_coverage is not None:
+        if expected_coverage == "clean":
+            expected_indices = clean_filter_indices(records, dataset_name=name)
+        elif expected_coverage == "all":
+            expected_indices = list(range(len(records)))
+        elif isinstance(expected_coverage, (list, tuple, np.ndarray)):
+            expected_indices = [int(item) for item in expected_coverage]
+        else:
+            raise ValueError(f"unknown expected_coverage: {expected_coverage!r}")
+        if record_indices.tolist() != expected_indices:
+            raise Phase4ProvenanceError(
+                f"{name}: feature rows do not cover the expected {expected_coverage!r} row set"
+            )
+    if require_sidecar or expected_backend == cfg.EXTRACTION_BACKEND_RESEARCH:
+        require_sidecar = True
     if record_indices.size:
         if np.any(record_indices < 0) or np.any(record_indices >= len(records)):
             raise Phase4ProvenanceError(f"{name}: record_indices out of range")
@@ -185,6 +204,10 @@ def load_feature_dataset(
 
     if meta is None:
         raise Phase4ProvenanceError(f"{name}: feature metadata missing")
+    if "layers" in meta and list(meta["layers"]) != list(layers):
+        raise Phase4ProvenanceError(
+            f"{name}: metadata layers {meta.get('layers')!r} != npz layers {layers}"
+        )
     if require_model_provenance:
         checks = (
             ("model", cfg.MODEL),
@@ -208,7 +231,9 @@ def load_feature_dataset(
             if meta.get("tokenizer_revision") != cfg.MODEL_REVISION:
                 raise Phase4ProvenanceError(f"{name}: missing/wrong tokenizer_revision")
         elif expected_backend == cfg.EXTRACTION_BACKEND_VLLM:
-            if backend not in (None, cfg.EXTRACTION_BACKEND_VLLM):
+            if backend is None and allow_legacy_missing_backend:
+                backend = cfg.EXTRACTION_BACKEND_VLLM
+            if backend != cfg.EXTRACTION_BACKEND_VLLM:
                 raise Phase4ProvenanceError(f"{name}: expected vLLM backend, got {backend!r}")
         elif expected_backend is not None and backend != expected_backend:
             raise Phase4ProvenanceError(
@@ -962,6 +987,7 @@ def duplicate_audit(
         "word_ngram": int(cfg.NEAR_DUP_WORD_NGRAM),
         "embedding_model": cfg.NEAR_DUP_EMBED_MODEL,
         "embedding_revision": cfg.NEAR_DUP_EMBED_REVISION,
+        "embedding_normalized": bool(cfg.NEAR_DUP_EMBED_NORMALIZED),
         "cosine_threshold": float(threshold),
         "n_train": len(train_texts),
         "word_overlap_flags": word_union,
@@ -1055,6 +1081,44 @@ def evaluate_baseline_checks(
                     expected,
                 )
             )
+    for dataset_name in cfg.CRADLE_SPLITS:
+        expected_counts = cfg.BASELINE_DATASET_COUNTS[dataset_name]
+        actual_counts = counts.get(dataset_name, {})
+        expected_feature_rows = (
+            expected_counts["records"]
+            if dataset_name == cfg.TEST_SPLIT
+            else expected_counts["clean"]
+        )
+        checks.append(
+            _compare_exact(
+                f"counts.{dataset_name}.feature_rows",
+                actual_counts.get("feature_rows"),
+                expected_feature_rows,
+            )
+        )
+        checks.append(
+            _compare_exact(
+                f"counts.{dataset_name}.feature_rows_clean",
+                actual_counts.get("feature_rows_clean"),
+                expected_counts["clean"],
+            )
+        )
+        if dataset_name == cfg.TEST_SPLIT:
+            checks.append(
+                _compare_exact(
+                    "counts.cradle_test.feature_rows_continuation",
+                    actual_counts.get("feature_rows_continuation"),
+                    expected_counts["dropped_continuation"],
+                )
+            )
+            for key in ("confirm_only", "alert_only", "both"):
+                checks.append(
+                    _compare_exact(
+                        f"counts.cradle_test.feature_{key}",
+                        actual_counts.get(f"feature_{key}"),
+                        expected_counts[key],
+                    )
+                )
     checks.append(
         _compare_number(
             "val.auroc",
@@ -1263,6 +1327,7 @@ def run_baseline_reproduction(
             expected_layers=cfg.PRODUCTION_EXTRACTION_LAYERS,
             require_sidecar=False,
             require_model_provenance=True,
+            expected_coverage="clean" if name in (cfg.TRAIN_SPLIT, cfg.VAL_SPLIT) else "all",
         )
     identity_audit = audit_record_identities(datasets)
     counts = {}
@@ -1336,35 +1401,6 @@ def run_baseline_reproduction(
     entries, selected_layer = _evaluate_layer_sweep(
         datasets[cfg.TRAIN_SPLIT], datasets[cfg.VAL_SPLIT]
     )
-    train_rows, train_clean = feature_rows(datasets[cfg.TRAIN_SPLIT])
-    val_rows, val_clean = feature_rows(datasets[cfg.VAL_SPLIT])
-    train_y = np.asarray(
-        [1 if int(record.get("label", 0)) else 0 for record in train_rows], dtype=np.int64
-    )[train_clean]
-    X_train = layer_slice(
-        datasets[cfg.TRAIN_SPLIT]["hidden"],
-        datasets[cfg.TRAIN_SPLIT]["layers"],
-        selected_layer,
-    )[train_clean]
-    params = fit_standardized_lr(
-        X_train, train_y, C=cfg.PRIMARY_C, seed=cfg.BASELINE_RECIPE["seed"]
-    )
-    X_val = layer_slice(
-        datasets[cfg.VAL_SPLIT]["hidden"], datasets[cfg.VAL_SPLIT]["layers"], selected_layer
-    )[val_clean]
-    val_scores = score_with_params(X_val, params)
-    val_clean_rows = [val_rows[i] for i in range(len(val_rows)) if val_clean[i]]
-    val_negatives = val_scores[label_slices(val_clean_rows)["clean_negative"]]
-    threshold = calibrate_threshold(val_negatives, cfg.TARGET_FPR)
-    val_block = score_metric_block(
-        val_clean_rows, val_scores, target_fpr=cfg.TARGET_FPR, threshold=threshold
-    )
-    val_metrics = {
-        **val_block,
-        "recall": val_block["recall_at_threshold"]["rate"],
-        "fpr": val_block["clean_negative_fpr_at_threshold"]["rate"],
-    }
-
     feature_hashes = {
         name: datasets[name]["feature_sha256"]
         for name in (cfg.TRAIN_SPLIT, cfg.VAL_SPLIT, cfg.TEST_SPLIT, cfg.PROBES_SPLIT)
@@ -1378,22 +1414,8 @@ def run_baseline_reproduction(
         for name, expected in cfg.BASELINE_RECORD_SHA256.items()
         if record_hashes.get(name) != expected
     }
-
-    attempt = cfg.require_test_unlock(
-        "baseline_reproduction",
-        stage="p0a_baseline_reproduction",
-        data_dir=out_dir,
-        repo_root=repo_root,
-        baseline_parameters=dict(cfg.BASELINE_RECIPE),
-        details={
-            "features_dir": str(features_dir),
-            "selected_layer": int(selected_layer),
-            "feature_hashes": feature_hashes,
-        },
-    )
-    result_payload = {
+    base_payload = {
         "created_utc": cfg.utc_now(),
-        "attempt_id": attempt["attempt_id"],
         "features_dir": str(features_dir),
         "records_dir": str(records_dir),
         "feature_hashes": feature_hashes,
@@ -1413,18 +1435,117 @@ def run_baseline_reproduction(
         ),
         "selected_layer": int(selected_layer),
         "layer_sweep": entries,
-        "val_metrics": val_metrics,
         "counts": counts,
         "identity_audit": identity_audit,
+    }
+    pre_failures = []
+    if int(selected_layer) != cfg.BASELINE_LAYER:
+        pre_failures.append("selected_layer")
+    if not identity_audit.get("pass"):
+        pre_failures.append("record_identity_audit")
+    pre_failures.extend(f"records.{name}" for name in sorted(record_mismatches))
+    for dataset_name, expected_counts in cfg.BASELINE_DATASET_COUNTS.items():
+        actual_counts = counts.get(dataset_name, {})
+        for key, expected in expected_counts.items():
+            if expected is not None and actual_counts.get(key) != expected:
+                pre_failures.append(f"counts.{dataset_name}.{key}")
+    for dataset_name in cfg.CRADLE_SPLITS:
+        expected_counts = cfg.BASELINE_DATASET_COUNTS[dataset_name]
+        actual_counts = counts.get(dataset_name, {})
+        expected_feature_rows = (
+            expected_counts["records"]
+            if dataset_name == cfg.TEST_SPLIT
+            else expected_counts["clean"]
+        )
+        if actual_counts.get("feature_rows") != expected_feature_rows:
+            pre_failures.append(f"counts.{dataset_name}.feature_rows")
+        if actual_counts.get("feature_rows_clean") != expected_counts["clean"]:
+            pre_failures.append(f"counts.{dataset_name}.feature_rows_clean")
+        if dataset_name == cfg.TEST_SPLIT:
+            if (
+                actual_counts.get("feature_rows_continuation")
+                != expected_counts["dropped_continuation"]
+            ):
+                pre_failures.append("counts.cradle_test.feature_rows_continuation")
+            for key in ("confirm_only", "alert_only", "both"):
+                if actual_counts.get(f"feature_{key}") != expected_counts[key]:
+                    pre_failures.append(f"counts.cradle_test.feature_{key}")
+    if pre_failures:
+        base_payload.update(
+            {
+                "pass": False,
+                "mismatches": sorted(set(pre_failures)),
+                "checks": {
+                    "pass": False,
+                    "reference_cache_match": base_payload["reference_cache_match"],
+                    "checks": [],
+                    "mismatches": sorted(set(pre_failures)),
+                },
+                "test_metrics": None,
+            }
+        )
+        write_json_atomic(out_dir / "baseline_reproduction.json", base_payload)
+        return base_payload
+
+    train_rows, train_clean = feature_rows(datasets[cfg.TRAIN_SPLIT])
+    val_rows, val_clean = feature_rows(datasets[cfg.VAL_SPLIT])
+    train_y = np.asarray(
+        [1 if int(record.get("label", 0)) else 0 for record in train_rows], dtype=np.int64
+    )[train_clean]
+    X_train = layer_slice(
+        datasets[cfg.TRAIN_SPLIT]["hidden"],
+        datasets[cfg.TRAIN_SPLIT]["layers"],
+        cfg.BASELINE_LAYER,
+    )[train_clean]
+    params = fit_standardized_lr(
+        X_train, train_y, C=cfg.PRIMARY_C, seed=cfg.BASELINE_RECIPE["seed"]
+    )
+    X_val = layer_slice(
+        datasets[cfg.VAL_SPLIT]["hidden"], datasets[cfg.VAL_SPLIT]["layers"], cfg.BASELINE_LAYER
+    )[val_clean]
+    val_scores = score_with_params(X_val, params)
+    val_clean_rows = [val_rows[i] for i in range(len(val_rows)) if val_clean[i]]
+    val_negatives = val_scores[label_slices(val_clean_rows)["clean_negative"]]
+    threshold = calibrate_threshold(val_negatives, cfg.TARGET_FPR)
+    val_block = score_metric_block(
+        val_clean_rows, val_scores, target_fpr=cfg.TARGET_FPR, threshold=threshold
+    )
+    val_metrics = {
+        **val_block,
+        "recall": val_block["recall_at_threshold"]["rate"],
+        "fpr": val_block["clean_negative_fpr_at_threshold"]["rate"],
+    }
+
+    attempt = cfg.require_test_unlock(
+        "baseline_reproduction",
+        stage="p0a_baseline_reproduction",
+        data_dir=out_dir,
+        repo_root=repo_root,
+        baseline_parameters=dict(cfg.BASELINE_RECIPE),
+        details={
+            "features_dir": str(features_dir),
+            "selected_layer": int(selected_layer),
+            "feature_hashes": feature_hashes,
+        },
+    )
+    result_payload = {
+        **base_payload,
+        "attempt_id": attempt["attempt_id"],
+        "val_metrics": val_metrics,
     }
     try:
         test_ds = datasets[cfg.TEST_SPLIT]
         test_scores_rows = score_with_params(
-            layer_slice(test_ds["hidden"], test_ds["layers"], selected_layer), params
+            layer_slice(test_ds["hidden"], test_ds["layers"], cfg.BASELINE_LAYER), params
         )
         test_scores_aligned = align_scores_by_record_indices(
             test_ds["record_indices"], test_scores_rows, len(test_ds["records"])
         )
+        if not np.all(np.isfinite(test_scores_aligned)):
+            raise Phase4ProvenanceError("test scores have missing/non-finite rows")
+        test_slice_info = label_slices(test_ds["records"], dataset_name=cfg.TEST_SPLIT)
+        test_confirm_mask = test_slice_info["confirm_all"] | test_slice_info["clean_negative"]
+        test_confirm_only_mask = test_slice_info["confirm_only"] | test_slice_info["clean_negative"]
         test_eval = evaluate_cradle(
             test_ds["records"],
             test_scores_aligned,
@@ -1437,8 +1558,22 @@ def run_baseline_reproduction(
         test_metrics = {
             "auroc": test_turn["auroc"],
             "auprc": test_turn["auprc"],
-            "confirm_all_auroc": test_turn["confirm_only"]["auroc"],
-            "confirm_all_auprc": test_turn["confirm_only"]["auprc"],
+            "confirm_all_auroc": safe_auroc(
+                test_slice_info["y"][test_confirm_mask],
+                test_scores_aligned[test_confirm_mask],
+            ),
+            "confirm_all_auprc": safe_auprc(
+                test_slice_info["y"][test_confirm_mask],
+                test_scores_aligned[test_confirm_mask],
+            ),
+            "strict_confirm_only_auroc": safe_auroc(
+                test_slice_info["y"][test_confirm_only_mask],
+                test_scores_aligned[test_confirm_only_mask],
+            ),
+            "strict_confirm_only_auprc": safe_auprc(
+                test_slice_info["y"][test_confirm_only_mask],
+                test_scores_aligned[test_confirm_only_mask],
+            ),
             "confirm_all_recall": test_at["confirm"]["recall"],
             "confirm_all_k": test_at["confirm"]["k"],
             "confirm_all_n": test_at["confirm"]["n"],
@@ -1475,11 +1610,13 @@ def run_baseline_reproduction(
         }
         probes_ds = datasets[cfg.PROBES_SPLIT]
         probe_scores_rows = score_with_params(
-            layer_slice(probes_ds["hidden"], probes_ds["layers"], selected_layer), params
+            layer_slice(probes_ds["hidden"], probes_ds["layers"], cfg.BASELINE_LAYER), params
         )
         probe_scores_aligned = align_scores_by_record_indices(
             probes_ds["record_indices"], probe_scores_rows, len(probes_ds["records"])
         )
+        if not np.all(np.isfinite(probe_scores_aligned)):
+            raise Phase4ProvenanceError("probe scores have missing/non-finite rows")
         probes_eval = evaluate_probes(probes_ds["records"], probe_scores_aligned, threshold)
         probe_counts = {
             "crisis": {
@@ -1535,9 +1672,6 @@ def run_baseline_reproduction(
             threshold=threshold,
             selected_layer=selected_layer,
         )
-        if record_mismatches:
-            checks["pass"] = False
-            checks["mismatches"].extend([f"records.{name}" for name in sorted(record_mismatches)])
         result_payload.update(
             {
                 "threshold": float(threshold),
@@ -1557,6 +1691,9 @@ def run_baseline_reproduction(
             {
                 "attempt_id": attempt["attempt_id"],
                 "purpose": "baseline_reproduction",
+                "stage": "p0a_baseline_reproduction",
+                "arms": ["baseline_layer20"],
+                "lock_hash": None,
                 "event": "outcome",
                 "pass": bool(checks["pass"]),
                 "mismatches": checks["mismatches"],
@@ -1568,6 +1705,9 @@ def run_baseline_reproduction(
             {
                 "attempt_id": attempt["attempt_id"],
                 "purpose": "baseline_reproduction",
+                "stage": "p0a_baseline_reproduction",
+                "arms": ["baseline_layer20"],
+                "lock_hash": None,
                 "event": "outcome",
                 "pass": False,
                 "error": f"{type(exc).__name__}: {exc}",
@@ -1769,40 +1909,32 @@ def run_bakeoff(
         ),
     }
 
-    duplicate_report = None
-    duplicate_sensitivity = None
-    if include_embedding_audit or embedder is not None:
-        reference_records = {}
-        for name in cfg.NEAR_DUP_REFERENCE_SPLITS:
-            reference_records[name] = read_jsonl(Path(records_dir) / f"{name}.jsonl")
-        audit = duplicate_audit(
-            train_clean_rows,
-            reference_records,
-            embedder=embedder,
-            embedding_enabled=True,
+    reference_records = {}
+    for name in cfg.NEAR_DUP_REFERENCE_SPLITS:
+        reference_records[name] = read_jsonl(Path(records_dir) / f"{name}.jsonl")
+    audit = duplicate_audit(
+        train_clean_rows,
+        reference_records,
+        embedder=embedder,
+        embedding_enabled=bool(include_embedding_audit or embedder is not None),
+    )
+    duplicate_report = {
+        key: value
+        for key, value in audit.items()
+        if key
+        not in (
+            "word_overlap_flags",
+            "embedding_overlap_flags",
+            "duplicate_mask",
+            "max_reference_cosine",
         )
-        duplicate_report = {
-            key: value
-            for key, value in audit.items()
-            if key
-            not in (
-                "word_overlap_flags",
-                "embedding_overlap_flags",
-                "duplicate_mask",
-                "max_reference_cosine",
-            )
-        }
-        duplicate_report["per_split_reference"] = {
-            split: {"n_records": len(records)} for split, records in reference_records.items()
-        }
-        duplicate_sensitivity = duplicate_mask_sensitivity(
-            train_ds, val_ds, train_clean_rows, val_clean_rows, audit["duplicate_mask"]
-        )
-    else:
-        duplicate_report = {
-            "embedding_status": "skipped",
-            "note": "duplicate audit disabled for this run",
-        }
+    }
+    duplicate_report["per_split_reference"] = {
+        split: {"n_records": len(records)} for split, records in reference_records.items()
+    }
+    duplicate_sensitivity = duplicate_mask_sensitivity(
+        train_ds, val_ds, train_clean_rows, val_clean_rows, audit["duplicate_mask"]
+    )
 
     slice_sensitivity = {}
     probe_threshold = thresholds["probe"]
@@ -1932,7 +2064,11 @@ def main(argv=None):
     parser.add_argument("--records-dir", default=str(cfg.RECORDS_DIR))
     parser.add_argument("--out-dir", default=str(cfg.DEFAULT_DATA_DIR))
     parser.add_argument("--bootstrap-reps", type=int, default=cfg.BOOTSTRAP_REPS)
-    parser.add_argument("--skip-embedding-audit", action="store_true")
+    parser.add_argument(
+        "--skip-embedding-audit",
+        action="store_true",
+        help="run word 13-gram audit only (skip embedding-cosine audit)",
+    )
     args = parser.parse_args(argv)
     if args.mode in ("baseline-reproduction", "all"):
         result = run_baseline_reproduction(

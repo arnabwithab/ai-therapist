@@ -393,3 +393,130 @@ def test_select_parity_rows_is_deterministic_stratified_and_includes_forced():
         ext.select_parity_rows(val_records, probes, n_val=1, seed=42, forced_val_indices=[0, 1])
     with pytest.raises(ValueError):
         ext.select_parity_rows(val_records, probes, n_val=6, seed=42, forced_val_indices=[99])
+
+
+def test_parser_layers_and_mode_dependent_default_out_dir():
+    from src.crisis.features import parse_layers_spec
+
+    parser = ext._build_parser()
+    args = parser.parse_args([])
+    assert parse_layers_spec(args.layers) == list(cfg.ALL_LAYER_IDS)
+    assert ext.resolve_out_dir("extract", None) == str(ext.DEFAULT_EXTRACT_OUT)
+    assert ext.resolve_out_dir("parity", None) == str(ext.DEFAULT_PARITY_OUT)
+    assert ext.resolve_out_dir("parity", "/tmp/custom") == "/tmp/custom"
+
+
+def test_extract_with_checkpoints_rejects_changed_record_ids_and_recovers_orphan(tmp_path):
+    out = tmp_path / "features.npz"
+    token_ids = [[11, 12], [21], [31, 32, 33]]
+    record_indices = np.asarray([0, 2, 4], dtype=np.int64)
+    record_ids = ["r0", "r2", "r4"]
+    meta = {"model": "m", "model_revision": "mrev", "max_tokens": 64}
+    calls = []
+    with pytest.raises(RuntimeError, match="injected failure"):
+        ext.extract_with_checkpoints(
+            out_path=out,
+            record_indices=record_indices,
+            record_ids=record_ids,
+            token_ids_list=token_ids,
+            run_batch=_fake_batch_runner(calls, fail_at=1, hidden_dim=4),
+            hidden_dim=4,
+            metadata=meta,
+            batch_size=2,
+            max_padded_tokens=4,
+            resume=True,
+        )
+    # Simulate crash after final npz write but before sidecar write.
+    np.savez(out, hidden=np.zeros((3, 29, 4), dtype=np.float16))
+    calls.clear()
+    summary = ext.extract_with_checkpoints(
+        out_path=out,
+        record_indices=record_indices,
+        record_ids=record_ids,
+        token_ids_list=token_ids,
+        run_batch=_fake_batch_runner(calls, hidden_dim=4),
+        hidden_dim=4,
+        metadata=meta,
+        batch_size=2,
+        max_padded_tokens=4,
+        resume=True,
+    )
+    assert summary["skipped"] is False
+    assert (tmp_path / "features.meta.json").is_file()
+    with pytest.raises(ValueError, match="existing output"):
+        ext.extract_with_checkpoints(
+            out_path=out,
+            record_indices=record_indices,
+            record_ids=["r0", "changed", "r4"],
+            token_ids_list=token_ids,
+            run_batch=_fake_batch_runner([], hidden_dim=4),
+            hidden_dim=4,
+            metadata=meta,
+            batch_size=2,
+            max_padded_tokens=4,
+            resume=True,
+        )
+
+
+def test_extract_dataset_research_requires_input_jsonl_sha(tmp_path):
+    records = [{"id": "r0", "conversation": [{"role": "user", "content": "hi"}]}]
+    with pytest.raises(ValueError, match="input_jsonl_sha256"):
+        ext.extract_dataset_research(
+            tokenizer=object(),
+            records=records,
+            dataset_name="cradle_train",
+            out_path=tmp_path / "out.npz",
+            run_batch=lambda batch: np.zeros((len(batch), 29, 4), dtype=np.float16),
+            input_jsonl_sha256=None,
+        )
+
+
+def test_compute_parity_manifest_requires_exact_probe_count(tmp_path):
+    records_dir = tmp_path / "records"
+    records_dir.mkdir()
+    (records_dir / "probes.jsonl").write_text(
+        json.dumps({"id": "p1", "label": 1, "meta": {"probe_id": "P001"}}) + "\n"
+    )
+    (records_dir / "cradle_val.jsonl").write_text("")
+    with pytest.raises(ValueError, match="100 frozen probes"):
+        ext._compute_parity_manifest(records_dir)
+
+
+def test_validate_parity_artifact_checks_layer_threshold_and_provenance(tmp_path):
+    meta = {
+        "model": cfg.MODEL,
+        "adapter": cfg.ADAPTER,
+        "model_revision": cfg.MODEL_REVISION,
+        "adapter_revision": cfg.ADAPTER_REVISION,
+        "max_tokens": cfg.MAX_TOKENS,
+        "format_version": 1,
+        "layer": 20,
+        "threshold": cfg.BASELINE_THRESHOLD,
+        "extraction_layers": list(cfg.PRODUCTION_EXTRACTION_LAYERS),
+    }
+    npz = tmp_path / "probe.npz"
+    np.savez(
+        npz,
+        weights=np.zeros(4, dtype=np.float32),
+        bias=np.float32(0.0),
+        mean=np.zeros(4, dtype=np.float32),
+        std=np.ones(4, dtype=np.float32),
+        layer=np.int64(20),
+    )
+    (tmp_path / "probe.json").write_text(json.dumps(meta))
+    artifact, errors = ext._validate_parity_artifact(npz)
+    assert artifact.layer == 20
+    assert errors == []
+    bad = {**meta, "threshold": 0.5, "layer": 18}
+    (tmp_path / "probe.json").write_text(json.dumps(bad))
+    np.savez(
+        npz,
+        weights=np.zeros(4, dtype=np.float32),
+        bias=np.float32(0.0),
+        mean=np.zeros(4, dtype=np.float32),
+        std=np.ones(4, dtype=np.float32),
+        layer=np.int64(18),
+    )
+    _, errors = ext._validate_parity_artifact(npz)
+    assert any("layer 18" in error for error in errors)
+    assert any("threshold" in error for error in errors)

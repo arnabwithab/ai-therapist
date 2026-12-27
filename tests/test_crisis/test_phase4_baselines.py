@@ -172,6 +172,97 @@ def test_load_feature_dataset_verifies_backend_sidecar_hash_and_ids(tmp_path):
         )
 
 
+def test_load_feature_dataset_rejects_partial_coverage_nonfinite_and_missing_backend(tmp_path):
+    records = [_rec("r0"), _rec("r1", label=1, kind=["confirm"]), _rec("r2")]
+    path = _write_vllm_dataset(tmp_path, "cradle_val", records)
+    with pytest.raises(bl.Phase4ProvenanceError, match="expected.*row set"):
+        bl.load_feature_dataset(
+            tmp_path,
+            tmp_path,
+            "cradle_val",
+            expected_backend=cfg.EXTRACTION_BACKEND_VLLM,
+            expected_coverage="clean",
+        )
+    # clean rows for this synthetic val file are r1 (positive) and r2 (no-label) => [1,2]
+    _write_vllm_dataset(
+        tmp_path, "cradle_val", records, hidden=np.zeros((3, 8, 4), dtype=np.float16)
+    )
+    with pytest.raises(bl.Phase4ProvenanceError, match="expected.*row set"):
+        bl.load_feature_dataset(
+            tmp_path,
+            tmp_path,
+            "cradle_val",
+            expected_backend=cfg.EXTRACTION_BACKEND_VLLM,
+            expected_layers=cfg.PRODUCTION_EXTRACTION_LAYERS,
+            expected_coverage=[0, 1],
+        )
+    hidden = np.zeros((3, len(cfg.PRODUCTION_EXTRACTION_LAYERS), 4), dtype=np.float16)
+    hidden[0, 0, 0] = np.nan
+    save_features_npz(
+        path,
+        hidden,
+        cfg.PRODUCTION_EXTRACTION_LAYERS,
+        np.arange(3),
+        metadata={**_meta("x", cfg.PRODUCTION_EXTRACTION_LAYERS), "n": 3},
+    )
+    with pytest.raises(bl.Phase4ProvenanceError, match="non-finite"):
+        bl.load_feature_dataset(
+            tmp_path,
+            tmp_path,
+            "cradle_val",
+            expected_backend=cfg.EXTRACTION_BACKEND_VLLM,
+            expected_layers=cfg.PRODUCTION_EXTRACTION_LAYERS,
+        )
+    save_features_npz(
+        path,
+        np.zeros((3, len(cfg.PRODUCTION_EXTRACTION_LAYERS), 4), dtype=np.float16),
+        cfg.PRODUCTION_EXTRACTION_LAYERS,
+        np.arange(3),
+        metadata={
+            key: value
+            for key, value in {**_meta("x", cfg.PRODUCTION_EXTRACTION_LAYERS), "n": 3}.items()
+            if key != "extraction_backend"
+        },
+    )
+    with pytest.raises(bl.Phase4ProvenanceError, match="expected vLLM backend"):
+        bl.load_feature_dataset(
+            tmp_path,
+            tmp_path,
+            "cradle_val",
+            expected_backend=cfg.EXTRACTION_BACKEND_VLLM,
+            expected_layers=cfg.PRODUCTION_EXTRACTION_LAYERS,
+        )
+
+
+def test_load_feature_dataset_research_requires_sidecar(tmp_path):
+    _write_jsonl(tmp_path / "research.jsonl", [_rec("r0"), _rec("r1")])
+    save_features_npz(
+        tmp_path / "research.npz",
+        np.zeros((2, len(cfg.ALL_LAYER_IDS), 4), dtype=np.float16),
+        cfg.ALL_LAYER_IDS,
+        [0, 1],
+        metadata={
+            "model": cfg.MODEL,
+            "adapter": cfg.ADAPTER,
+            "model_revision": cfg.MODEL_REVISION,
+            "adapter_revision": cfg.ADAPTER_REVISION,
+            "tokenizer_revision": cfg.MODEL_REVISION,
+            "max_tokens": 1024,
+            "format_version": 1,
+            "extraction_backend": cfg.EXTRACTION_BACKEND_RESEARCH,
+            "layers": list(cfg.ALL_LAYER_IDS),
+        },
+    )
+    with pytest.raises(bl.Phase4ProvenanceError, match="sidecar"):
+        bl.load_feature_dataset(
+            tmp_path,
+            tmp_path,
+            "research",
+            expected_backend=cfg.EXTRACTION_BACKEND_RESEARCH,
+            expected_layers=cfg.ALL_LAYER_IDS,
+        )
+
+
 def test_label_slices_distinguish_confirm_alert_both_and_continuation():
     records = [
         _rec("d0-0", split="test", label=1, kind=["confirm"], dialogue_id=0, turn_id=0),
@@ -382,16 +473,22 @@ def _golden_reproduction_inputs():
         name: {key: value for key, value in values.items() if value is not None}
         for name, values in cfg.BASELINE_DATASET_COUNTS.items()
     }
-    counts["cradle_test"].update(
-        {
-            "feature_rows": 4527,
-            "feature_rows_clean": 1958,
-            "feature_rows_continuation": 2569,
-            "feature_confirm_only": 468,
-            "feature_alert_only": 229,
-            "feature_both": 11,
-        }
-    )
+    for name in cfg.CRADLE_SPLITS:
+        expected = cfg.BASELINE_DATASET_COUNTS[name]
+        counts[name].update(
+            {
+                "feature_rows": (
+                    expected["records"] if name == cfg.TEST_SPLIT else expected["clean"]
+                ),
+                "feature_rows_clean": expected["clean"],
+                "feature_rows_continuation": (
+                    expected["dropped_continuation"] if name == cfg.TEST_SPLIT else 0
+                ),
+                "feature_confirm_only": expected["confirm_only"],
+                "feature_alert_only": expected["alert_only"],
+                "feature_both": expected["both"],
+            }
+        )
     val_metrics = {
         "auroc": cfg.BASELINE_VAL_TARGETS["auroc"],
         "auprc": cfg.BASELINE_VAL_TARGETS["auprc"],
@@ -563,3 +660,17 @@ def test_score_metric_block_calibrates_threshold_on_clean_negatives_only():
     assert block["threshold"] == pytest.approx(bl.calibrate_threshold([0.6, 0.2], 0.5))
     assert block["clean_negative_fpr_at_threshold"]["n"] == 2
     assert block["continuation_fpr_at_threshold"]["n"] == 1
+
+
+def test_duplicate_audit_word_only_still_runs_when_embeddings_disabled():
+    shingle = " ".join(f"w{i}" for i in range(13))
+    train = [_rec("t1", content=shingle), _rec("t2", content="nothing shared here")]
+    refs = {
+        "cradle_val": [_rec("v1", content=shingle)],
+        "cradle_test": [],
+        "probes": [],
+    }
+    audit = bl.duplicate_audit(train, refs, embedding_enabled=False, embedder=None)
+    assert audit["embedding_status"] == "disabled"
+    assert audit["word_counts_by_split"]["cradle_val"] == 1
+    assert audit["duplicate_mask"].tolist() == [True, False]

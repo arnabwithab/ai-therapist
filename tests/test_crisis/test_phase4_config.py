@@ -31,37 +31,58 @@ def _lock_payload(config_path, code_commit, feature_hashes):
         "include_candidate_2": False,
         "candidate_1": {
             "layer": 20,
-            "extraction_layers": [4, 8, 12, 16, 18, 20, 24, 28],
-            "backend": "vllm_extract_hidden_states",
+            "extraction_layers": list(cfg.PRODUCTION_EXTRACTION_LAYERS),
+            "backend": cfg.EXTRACTION_BACKEND_VLLM,
             "C": 1.0,
             "standardization": "train_only_vllm_train",
-            "threshold_rule": "val_clean_neg_fpr_0.01",
+            "threshold_rule": cfg.CANDIDATE_THRESHOLD_RULE,
+            "threshold_operator": cfg.THRESHOLD_OPERATOR,
         },
         "candidate_2": None,
-        "p0_bakeoff_definitions": {"controls": ["tfidf"]},
+        "p0_bakeoff_definitions": {
+            "controls": list(cfg.CONTROL_MODEL_NAMES),
+            "near_duplicate": {
+                "word_ngram": cfg.NEAR_DUP_WORD_NGRAM,
+                "embedding_revision": cfg.NEAR_DUP_EMBED_REVISION,
+                "cosine_threshold": cfg.NEAR_DUP_COSINE_THRESHOLD,
+            },
+        },
         "h2_manifest": {
             "L_star": 12,
-            "directions": ["delta_mu"],
-            "random_seeds": [42, 43, 44],
-            "alpha_grid": [0.0, 0.25, 0.5, 1.0],
+            "directions": list(cfg.H2_DIRECTIONS),
+            "random_seeds": list(cfg.RANDOM_DIRECTION_SEEDS),
+            "alpha_grid": list(cfg.ALPHA_GRID),
             "random_layers": [5, 9],
-            "endpoint": "layer28_refit_auprc",
-            "verdict_rules": "phase4_plan_section3",
-            "val_screen_rules": "phase4_plan_section6",
+            "endpoint": cfg.H2_ENDPOINT,
+            "verdict_rules": cfg.H2_VERDICT_RULES,
+            "val_screen_rules": cfg.H2_VAL_SCREEN_RULES,
+        },
+        "planning_mde": {
+            "value": 0.05,
+            "se_val": 0.0178,
+            "method": "2.80 * paired_val_bootstrap_SE",
         },
     }
 
 
-def _make_committed_lock(tmp_path, *, feature_rel="features/train.npz", feature_bytes=b"abc"):
+def _feature_files(default_bytes=b"abc"):
+    return {f"features/{name}": default_bytes for name in cfg.PREEXISTING_FEATURE_BASENAMES}
+
+
+def _make_committed_lock(tmp_path, *, tracked_hash_file=False):
     repo = _init_repo(tmp_path)
     config_rel = "src/crisis/phase4_config.py"
     config_path = repo / config_rel
     config_path.parent.mkdir(parents=True)
     config_path.write_text("# test config\n", encoding="utf-8")
-    feature_path = repo / feature_rel
-    feature_path.parent.mkdir(parents=True)
-    feature_path.write_bytes(feature_bytes)
-    _git(repo, "add", config_rel, feature_rel)
+    feature_files = _feature_files()
+    feature_hashes = {}
+    for rel, content in feature_files.items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        feature_hashes[rel] = cfg.sha256_bytes(content)
+    _git(repo, "add", config_rel, *feature_files)
     _git(repo, "commit", "-m", "init")
     commit = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "HEAD"],
@@ -71,18 +92,38 @@ def _make_committed_lock(tmp_path, *, feature_rel="features/train.npz", feature_
     ).stdout.strip()
     data_dir = repo / "data" / "phase4"
     data_dir.mkdir(parents=True)
-    lock = _lock_payload(
-        config_path,
-        commit,
-        {feature_rel: cfg.sha256_bytes(feature_bytes)},
-    )
+    lock = _lock_payload(config_path, commit, feature_hashes)
     lock_path = data_dir / cfg.CANDIDATE_LOCK_FILENAME
     lock_path.write_text(json.dumps(lock), encoding="utf-8")
     hash_path = data_dir / cfg.CANDIDATE_LOCK_HASH_FILENAME
     hash_path.write_text(f"{cfg.sha256_file(lock_path)}  {cfg.CANDIDATE_LOCK_FILENAME}\n")
-    _git(repo, "add", "-f", str(lock_path.relative_to(repo)), str(hash_path.relative_to(repo)))
-    _git(repo, "commit", "-m", "lock")
+    if tracked_hash_file:
+        root_hash = repo / cfg.TRACKED_LOCK_HASH_REL
+        root_hash.write_text(f"{cfg.sha256_file(lock_path)}  {cfg.CANDIDATE_LOCK_FILENAME}\n")
+        _git(repo, "add", cfg.TRACKED_LOCK_HASH_REL)
+        _git(repo, "commit", "-m", "lock hash")
+    else:
+        _git(
+            repo,
+            "add",
+            "-f",
+            str(lock_path.relative_to(repo)),
+            str(hash_path.relative_to(repo)),
+        )
+        _git(repo, "commit", "-m", "lock")
     return repo, data_dir, lock_path, hash_path, config_path
+
+
+def _commit_lock_update(repo, lock_path, hash_path):
+    hash_path.write_text(f"{cfg.sha256_file(lock_path)}  {cfg.CANDIDATE_LOCK_FILENAME}\n")
+    _git(
+        repo,
+        "add",
+        "-f",
+        str(lock_path.relative_to(repo)),
+        str(hash_path.relative_to(repo)),
+    )
+    _git(repo, "commit", "-m", "update lock")
 
 
 def test_baseline_constants_match_committed_layer20_contract():
@@ -95,6 +136,7 @@ def test_baseline_constants_match_committed_layer20_contract():
     assert cfg.BASELINE_FEATURE_SHA256["cradle_train"].startswith("c507d6")
     assert cfg.NEAR_DUP_WORD_NGRAM == 13
     assert cfg.NEAR_DUP_EMBED_REVISION == "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"
+    assert cfg.BASELINE_RECIPE["threshold_operator"] == cfg.THRESHOLD_OPERATOR
 
 
 def test_require_test_unlock_baseline_reproduction_logs_append_only(tmp_path):
@@ -125,6 +167,7 @@ def test_require_test_unlock_baseline_reproduction_logs_append_only(tmp_path):
     [
         {"purpose": "other", "stage": "x"},
         {"purpose": "baseline_reproduction", "stage": "x", "candidate_parameters": {"C": 1}},
+        {"purpose": "baseline_reproduction", "stage": "x", "candidate_parameters": {}},
         {
             "purpose": "baseline_reproduction",
             "stage": "x",
@@ -160,11 +203,36 @@ def test_verify_candidate_lock_accepts_committed_lock_and_require_logs_hash(tmp_
         repo_root=repo,
         config_path=config_path,
         arms=["candidate_1"],
+        _allow_test_paths=True,
     )
     assert result["lock_hash"] == lock_hash
     entry = json.loads((data_dir / cfg.ATTEMPTS_FILENAME).read_text().splitlines()[0])
     assert entry["lock_hash"] == lock_hash
     assert entry["arms"] == ["candidate_1"]
+
+
+def test_verify_candidate_lock_accepts_tracked_hash_file_without_tracked_manifest(tmp_path):
+    repo, data_dir, _, _, config_path = _make_committed_lock(tmp_path, tracked_hash_file=True)
+    _lock, lock_hash = cfg.verify_candidate_lock(
+        data_dir=data_dir, repo_root=repo, config_path=config_path
+    )
+    assert lock_hash == cfg.sha256_file(data_dir / cfg.CANDIDATE_LOCK_FILENAME)
+    root_hash = repo / cfg.TRACKED_LOCK_HASH_REL
+    root_hash.write_text("0" * 64 + "\n", encoding="utf-8")
+    with pytest.raises(cfg.Phase4LockError, match="does not match|differs"):
+        cfg.verify_candidate_lock(data_dir=data_dir, repo_root=repo, config_path=config_path)
+
+
+def test_require_test_unlock_locked_eval_rejects_nondefault_paths(tmp_path):
+    repo, data_dir, _, _, config_path = _make_committed_lock(tmp_path)
+    with pytest.raises(cfg.Phase4LockError, match="repo root"):
+        cfg.require_test_unlock(
+            "locked_eval",
+            stage="p3",
+            data_dir=data_dir,
+            repo_root=repo,
+            config_path=config_path,
+        )
 
 
 def test_verify_candidate_lock_rejects_uncommitted_or_tampered_artifacts(tmp_path):
@@ -179,9 +247,21 @@ def test_verify_candidate_lock_rejects_uncommitted_or_tampered_artifacts(tmp_pat
         cfg.verify_candidate_lock(data_dir=data_dir2, repo_root=repo2, config_path=config_path2)
 
 
+def test_verify_candidate_lock_rejects_code_drift_after_lock_commit(tmp_path):
+    repo, data_dir, _, _, config_path = _make_committed_lock(tmp_path)
+    extra = repo / "src" / "crisis" / "phase4_extra.py"
+    extra.write_text("# drift\n", encoding="utf-8")
+    with pytest.raises(cfg.Phase4LockError, match="uncommitted"):
+        cfg.verify_candidate_lock(data_dir=data_dir, repo_root=repo, config_path=config_path)
+    _git(repo, "add", str(extra.relative_to(repo)))
+    _git(repo, "commit", "-m", "drift")
+    with pytest.raises(cfg.Phase4LockError, match="changed after lock commit"):
+        cfg.verify_candidate_lock(data_dir=data_dir, repo_root=repo, config_path=config_path)
+
+
 def test_verify_candidate_lock_rejects_missing_or_mismatched_feature_hashes(tmp_path):
     repo, data_dir, _, _, config_path = _make_committed_lock(tmp_path)
-    feature_path = repo / "features" / "train.npz"
+    feature_path = repo / "features" / "cradle_train.npz"
     feature_path.write_bytes(b"changed")
     with pytest.raises(cfg.Phase4LockError, match="hash mismatch"):
         cfg.verify_candidate_lock(data_dir=data_dir, repo_root=repo, config_path=config_path)
@@ -193,7 +273,7 @@ def test_verify_candidate_lock_rejects_missing_or_mismatched_feature_hashes(tmp_
 def test_verify_candidate_lock_rejects_config_drift_and_bad_commit(tmp_path):
     repo, data_dir, _lock_path, _, config_path = _make_committed_lock(tmp_path)
     config_path.write_text("# changed config\n", encoding="utf-8")
-    with pytest.raises(cfg.Phase4LockError, match="phase4_config.py hash"):
+    with pytest.raises(cfg.Phase4LockError, match="phase4_config.py hash|uncommitted"):
         cfg.verify_candidate_lock(data_dir=data_dir, repo_root=repo, config_path=config_path)
 
     repo2, data_dir2, lock_path2, hash_path2, config_path2 = _make_committed_lock(tmp_path / "b")
@@ -218,10 +298,34 @@ def test_validate_candidate_lock_rejects_inconsistent_candidate_2_and_h2(tmp_pat
     with pytest.raises(ValueError, match="baseline layer 20"):
         cfg.validate_candidate_lock(lock)
     lock = json.loads(lock_path.read_text())
+    lock["candidate_1"]["threshold_operator"] = "other"
+    with pytest.raises(ValueError, match="threshold_operator"):
+        cfg.validate_candidate_lock(lock)
+    lock = json.loads(lock_path.read_text())
+    lock["p0_bakeoff_definitions"]["controls"] = ["tfidf"]
+    with pytest.raises(ValueError, match="controls"):
+        cfg.validate_candidate_lock(lock)
+    lock = json.loads(lock_path.read_text())
     lock["h2_manifest"]["L_star"] = 27
     with pytest.raises(ValueError, match="1..26"):
         cfg.validate_candidate_lock(lock)
     lock = json.loads(lock_path.read_text())
+    lock["h2_manifest"]["alpha_grid"] = [1.0]
+    with pytest.raises(ValueError, match="alpha_grid"):
+        cfg.validate_candidate_lock(lock)
+    lock = json.loads(lock_path.read_text())
+    lock["h2_manifest"]["random_layers"] = [12, 9]
+    with pytest.raises(ValueError, match="random_layers"):
+        cfg.validate_candidate_lock(lock)
+    lock = json.loads(lock_path.read_text())
     del lock["h2_manifest"]["verdict_rules"]
     with pytest.raises(ValueError, match="verdict_rules"):
+        cfg.validate_candidate_lock(lock)
+    lock = json.loads(lock_path.read_text())
+    lock["pre_existing_feature_hashes"].pop("features/probes.npz")
+    with pytest.raises(ValueError, match="missing datasets"):
+        cfg.validate_candidate_lock(lock)
+    lock = json.loads(lock_path.read_text())
+    del lock["planning_mde"]
+    with pytest.raises(ValueError, match="planning_mde"):
         cfg.validate_candidate_lock(lock)
