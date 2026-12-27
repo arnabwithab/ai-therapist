@@ -657,6 +657,7 @@ def _write_artifact(tmp_path):
         "model_revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
         "adapter_revision": "3e40a244312516ed8cd8da4d0c29d87c1c2fe6a9",
         "layer": 1,
+        "extraction_layers": [0, 1],
         "threshold": 0.5,
         "max_tokens": 1024,
         "format_version": 1,
@@ -669,14 +670,17 @@ def _write_artifact(tmp_path):
     return npz_path
 
 
-def _write_feature_file(features_dir, name, records, x_values):
-    hidden = np.zeros((len(records), 2, 4), dtype=np.float32)
-    hidden[:, 1, 0] = np.asarray(x_values, dtype=np.float32)
+def _write_feature_file(features_dir, name, records, x_values, *, layers=(0, 1), metadata=None):
+    layer_list = list(layers)
+    hidden = np.zeros((len(records), len(layer_list), 4), dtype=np.float32)
+    value_layer = layer_list.index(1) if 1 in layer_list else len(layer_list) - 1
+    hidden[:, value_layer, 0] = np.asarray(x_values, dtype=np.float32)
     save_features_npz(
         features_dir / f"{name}.npz",
         hidden,
-        [0, 1],
+        layer_list,
         list(range(len(records))),
+        metadata=metadata,
     )
 
 
@@ -980,3 +984,110 @@ def test_render_markdown_uses_multi_layer_extraction_metadata():
     assert "multi-layer" in markdown
     assert "probe operates on layer 14" in markdown
     assert "eagle_aux_hidden_state_layer_ids=[18]" not in markdown
+
+
+def test_normalize_layers_requires_strictly_ascending_unique_non_negative():
+    assert eval_mod._normalize_layers([12, 14, 18]) == [12, 14, 18]
+    assert eval_mod._normalize_layers(np.asarray([0, 7])) == [0, 7]
+    for bad in (
+        [18, 12],
+        [12, 12],
+        [-1, 4],
+        [True, 4],
+        [4.0],
+        "4,8",
+        None,
+        [],
+        np.asarray([14, 12]),
+    ):
+        assert eval_mod._normalize_layers(bad) is None
+
+
+def test_feature_file_layers_handles_corrupt_zips_and_eof(tmp_path, monkeypatch):
+    bad = tmp_path / "bad.npz"
+    bad.write_bytes(b"not a zip")
+    assert eval_mod._feature_file_layers(bad) is None
+
+    def raise_eof(*args, **kwargs):
+        raise EOFError("truncated")
+
+    monkeypatch.setattr(eval_mod.np, "load", raise_eof)
+    assert eval_mod._feature_file_layers(tmp_path / "anything.npz") is None
+
+
+def test_feature_file_layers_rejects_non_ascending_metadata(tmp_path):
+    path = tmp_path / "cradle_test.npz"
+    hidden = np.zeros((1, 2, 2), dtype=np.float32)
+    save_features_npz(path, hidden, [0, 1], [0], metadata={"layers": [1, 0]})
+    assert eval_mod._feature_file_layers(path) is None
+
+
+def test_resolve_extraction_layers_prefers_artifact_and_rejects_feature_mismatch(tmp_path):
+    artifact_meta = {"layer": 14, "extraction_layers": [12, 14, 18]}
+    assert eval_mod._resolve_extraction_layers(artifact_meta, tmp_path, ("cradle_test",), 14) == [
+        12,
+        14,
+        18,
+    ]
+
+    matching_dir = tmp_path / "matching"
+    _write_feature_file(
+        matching_dir,
+        "cradle_test",
+        [{"label": 0}],
+        [0.0],
+        layers=[12, 14, 18],
+        metadata={"layers": [12, 14, 18]},
+    )
+    assert eval_mod._resolve_extraction_layers(
+        artifact_meta, matching_dir, ("cradle_test",), 14
+    ) == [12, 14, 18]
+
+    mismatch_dir = tmp_path / "mismatch"
+    _write_feature_file(
+        mismatch_dir,
+        "cradle_test",
+        [{"label": 0}],
+        [0.0],
+        layers=[0, 1],
+        metadata={"layers": [0, 1]},
+    )
+    with pytest.raises(ValueError, match="do not match"):
+        eval_mod._resolve_extraction_layers(artifact_meta, mismatch_dir, ("cradle_test",), 14)
+
+
+def test_resolve_extraction_layers_legacy_artifact_falls_back_to_artifact_layer(tmp_path):
+    artifact_meta = {"layer": 7}
+    assert eval_mod._resolve_extraction_layers(artifact_meta, tmp_path, ("cradle_test",), 7) == [7]
+    matching_dir = tmp_path / "matching"
+    _write_feature_file(
+        matching_dir,
+        "cradle_test",
+        [{"label": 0}],
+        [0.0],
+        layers=[7],
+        metadata={"layers": [7]},
+    )
+    assert eval_mod._resolve_extraction_layers(
+        artifact_meta, matching_dir, ("cradle_test",), 7
+    ) == [7]
+
+    mismatch_dir = tmp_path / "mismatch"
+    _write_feature_file(mismatch_dir, "cradle_test", [{"label": 0}], [0.0])
+    with pytest.raises(ValueError, match="do not match"):
+        eval_mod._resolve_extraction_layers(artifact_meta, mismatch_dir, ("cradle_test",), 7)
+
+
+@pytest.mark.parametrize(
+    "meta",
+    [
+        {"layer": 14, "extraction_layers": [18, 12]},
+        {"layer": 14, "extraction_layers": [12, 12, 18]},
+        {"layer": 14, "extraction_layers": [12, 18]},
+        {"layer": 14, "extraction_layers": "12,14,18"},
+        {"layer": 14, "extraction_layers": []},
+    ],
+)
+def test_resolve_extraction_layers_validates_artifact_metadata(tmp_path, meta):
+    with pytest.raises(ValueError, match="extraction_layers"):
+        eval_mod._resolve_extraction_layers(meta, tmp_path, ("cradle_test",), meta["layer"])

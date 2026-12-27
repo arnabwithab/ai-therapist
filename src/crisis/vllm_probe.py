@@ -11,6 +11,7 @@ from uuid import uuid4
 import httpx
 import numpy as np
 
+from src.crisis.features import require_layers
 from src.crisis.format import render_probe_text
 from src.crisis.hidden_state_io import (
     cleanup_hidden_states,
@@ -67,8 +68,8 @@ def check_artifact_metadata(meta, model_name, adapter_name):
 
 
 def _validate_artifact_layer(artifact):
-    # The vLLM server's eagle_aux_hidden_state_layer_ids must include exactly
-    # artifact.layer (Makefile CRISIS_LAYERS=18 serves layer 18).
+    # Serving vLLM must extract exactly the artifact's recorded extraction layers;
+    # legacy single-layer artifacts without extraction_layers use [artifact.layer].
     layer = artifact.layer
     if isinstance(layer, bool) or not isinstance(layer, int) or layer < 0:
         raise ValueError("probe artifact layer must be a non-negative integer")
@@ -82,6 +83,20 @@ def _validate_artifact_layer(artifact):
         raise ValueError(
             f"probe artifact layer {layer!r} does not match metadata layer {meta_layer!r}"
         )
+
+
+def _resolve_extraction_layers(artifact):
+    layer = artifact.layer
+    meta = artifact.meta if isinstance(artifact.meta, dict) else {}
+    if "extraction_layers" not in meta:
+        return [layer]
+    try:
+        layers = require_layers(meta.get("extraction_layers"))
+    except ValueError as exc:
+        raise ValueError(f"invalid probe artifact extraction_layers: {exc}") from exc
+    if layer not in layers:
+        raise ValueError(f"probe artifact layer {layer} not present in extraction_layers {layers}")
+    return layers
 
 
 def _resolve_str(label, value, env_name, default):
@@ -142,7 +157,25 @@ def hidden_ttl_s(timeout_s):
     return value
 
 
-def _extract_last_token_hidden(payload, input_ids):
+def _extract_last_token_hidden(payload, input_ids, layer_index, expected_layers=None):
+    if isinstance(layer_index, bool) or not isinstance(layer_index, (int, np.integer)):
+        raise ProbeError("probe hidden states layer index must be an integer")
+    layer_index = int(layer_index)
+    if layer_index < 0:
+        raise ProbeError("probe hidden states layer index must be non-negative")
+    if expected_layers is None:
+        n_layers = layer_index + 1
+    elif isinstance(expected_layers, (list, tuple, np.ndarray)):
+        n_layers = len(expected_layers)
+    elif isinstance(expected_layers, bool) or not isinstance(expected_layers, (int, np.integer)):
+        raise ProbeError("probe hidden states layer count must be an integer")
+    else:
+        n_layers = int(expected_layers)
+    if n_layers < 1 or layer_index >= n_layers:
+        raise ProbeError(
+            f"probe hidden states layer index {layer_index} is out of range "
+            f"for {n_layers} layers"
+        )
     if not isinstance(payload, dict):
         raise ProbeError("probe hidden states payload is not a mapping")
     if "token_ids" not in payload:
@@ -165,11 +198,11 @@ def _extract_last_token_hidden(payload, input_ids):
     token_count = expected_ids.shape[0]
     if hidden.ndim != 3:
         raise ProbeError(f"probe hidden_states shape {hidden.shape} is invalid")
-    if hidden.shape[0] != token_count or hidden.shape[1] != 1 or hidden.shape[2] < 1:
+    if hidden.shape[0] != token_count or hidden.shape[1] != n_layers or hidden.shape[2] < 1:
         raise ProbeError(f"probe hidden_states shape {hidden.shape} is invalid")
     if not np.all(np.isfinite(hidden)):
         raise ProbeError("probe hidden_states contains non-finite values")
-    return hidden[-1, 0, :]
+    return hidden[-1, layer_index, :]
 
 
 class VLLMProbeClient:
@@ -211,6 +244,8 @@ class VLLMProbeClient:
         self.artifact = ProbeArtifact.load(self.probe_path)
         check_artifact_metadata(self.artifact.meta, DEFAULT_MODEL, DEFAULT_ADAPTER)
         _validate_artifact_layer(self.artifact)
+        self.extraction_layers = _resolve_extraction_layers(self.artifact)
+        self._layer_index = self.extraction_layers.index(self.artifact.layer)
 
     def _get_tokenizer(self):
         if self.tokenizer is not None:
@@ -276,7 +311,9 @@ class VLLMProbeClient:
             raise
         except Exception as e:
             raise ProbeError(f"failed to load probe hidden states: {e}") from e
-        hidden_vector = _extract_last_token_hidden(payload, input_ids)
+        hidden_vector = _extract_last_token_hidden(
+            payload, input_ids, self._layer_index, self.extraction_layers
+        )
         try:
             prob = float(self.artifact.predict_proba(hidden_vector))
         except Exception as e:

@@ -280,6 +280,100 @@ def test_score_supports_custom_layer_and_threshold_metadata(tmp_path, monkeypatc
     assert out["crisis"] is True
 
 
+def test_score_supports_multi_layer_extraction_and_selects_artifact_layer_column(
+    tmp_path, monkeypatch
+):
+    npz = _write_artifact(
+        tmp_path,
+        meta={"layer": 14, "extraction_layers": [12, 14, 18]},
+        weights=[1.0, 2.0],
+        bias=-0.5,
+        mean=[0.5, 1.0],
+        std=[0.5, 2.0],
+    )
+
+    def hidden_factory(body):
+        hidden = np.zeros((len(body["prompt"]), 3, 2), dtype=np.float32)
+        hidden[-1, 0] = [9.0, 9.0]
+        hidden[-1, 1] = [1.0, 3.0]
+        hidden[-1, 2] = [8.0, 8.0]
+        return hidden
+
+    handler, _ = _hidden_handler(hidden_factory=hidden_factory)
+    _patch_render(monkeypatch)
+    out = _client(tmp_path, npz, handler).score([{"role": "user", "content": "hi"}])
+    expected = 1.0 / (1.0 + math.exp(-2.5))
+    assert out["score"] == pytest.approx(expected)
+    assert out["layer"] == 14
+    assert out["crisis"] is True
+
+
+@pytest.mark.parametrize("hidden_layers", [2, 4])
+def test_score_rejects_wrong_multi_layer_hidden_count_and_cleans_up(
+    tmp_path, monkeypatch, hidden_layers
+):
+    npz = _write_artifact(
+        tmp_path,
+        meta={"layer": 14, "extraction_layers": [12, 14, 18]},
+    )
+
+    def hidden_factory(body):
+        return np.zeros((len(body["prompt"]), hidden_layers, 2), dtype=np.float32)
+
+    handler, seen = _hidden_handler(hidden_factory=hidden_factory)
+    _patch_render(monkeypatch)
+    with pytest.raises(vllm_probe.ProbeError, match="shape"):
+        _client(tmp_path, npz, handler).score([{"role": "user", "content": "hi"}])
+    assert not Path(seen["path"]).exists()
+
+
+@pytest.mark.parametrize(
+    "extraction_layers,layer",
+    [
+        ([12, 14, 18], 16),
+        ([12, 18], 14),
+    ],
+)
+def test_client_rejects_artifact_layer_missing_from_extraction_layers(
+    tmp_path, extraction_layers, layer
+):
+    npz = _write_artifact(
+        tmp_path,
+        meta={"layer": layer, "extraction_layers": extraction_layers},
+    )
+    with pytest.raises(ValueError, match="extraction_layers"):
+        _client(tmp_path, npz)
+
+
+@pytest.mark.parametrize(
+    "bad_layers",
+    [
+        [18, 12],
+        [12, 12],
+        [-1, 12, 18],
+        [True, 12],
+        [12.0, 14, 18],
+        "12,14,18",
+        [],
+        None,
+    ],
+)
+def test_client_rejects_invalid_extraction_layers_metadata(tmp_path, bad_layers):
+    npz = _write_artifact(
+        tmp_path,
+        meta={"layer": 12, "extraction_layers": bad_layers},
+    )
+    with pytest.raises(ValueError, match="extraction_layers"):
+        _client(tmp_path, npz)
+
+
+def test_client_legacy_artifact_without_extraction_layers_uses_single_layer(tmp_path):
+    npz = _write_artifact(tmp_path)
+    client = _client(tmp_path, npz)
+    assert client.extraction_layers == [18]
+    assert client._layer_index == 0
+
+
 @pytest.mark.parametrize(
     "payload",
     [

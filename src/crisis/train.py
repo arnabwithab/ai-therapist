@@ -14,6 +14,7 @@ from src.crisis.features import (
     DEFAULT_MODEL,
     clean_filter_indices,
     read_jsonl,
+    require_layers,
 )
 
 TRAIN_SPLITS = ("cradle_train",)
@@ -430,45 +431,35 @@ def train_probe(args):
         name: load_dataset(features_dir, records_dir, name) for name in TRAIN_SPLITS + VAL_SPLITS
     }
     base_layers = splits["cradle_train"]["layers"]
+    extraction_layers = require_layers(base_layers.tolist())
     for name, split in splits.items():
-        if not np.array_equal(split["layers"], base_layers):
+        if split["layers"].tolist() != extraction_layers:
             raise ValueError(
                 f"{name}: layers {split['layers'].tolist()} do not match "
-                f"cradle_train {base_layers.tolist()}"
+                f"cradle_train {extraction_layers}"
             )
     model_revision, adapter_revision = resolve_feature_provenance(
         splits, args.model_revision, args.adapter_revision
     )
 
-    train_masks = {
-        name: (
-            clean_row_mask(splits[name]["records"], splits[name]["record_indices"], name)
-            if name.startswith("cradle")
-            else np.ones(splits[name]["hidden"].shape[0], dtype=bool)
-        )
-        for name in TRAIN_SPLITS
-    }
+    train_split = splits["cradle_train"]
+    train_mask = clean_row_mask(
+        train_split["records"], train_split["record_indices"], "cradle_train"
+    )
     cradle_val_mask = clean_row_mask(
         splits["cradle_val"]["records"],
         splits["cradle_val"]["record_indices"],
         "cradle_val",
     )
 
-    y_train = np.concatenate([splits[name]["labels"][train_masks[name]] for name in TRAIN_SPLITS])
+    y_train = train_split["labels"][train_mask]
     y_val_cradle = splits["cradle_val"]["labels"][cradle_val_mask]
 
     entries = []
     fitted = {}
     val_scores_by_layer = {}
-    for layer in base_layers.tolist():
-        layer = int(layer)
-        X_train = np.concatenate(
-            [
-                take_layer(splits[name]["hidden"], splits[name]["layers"], layer)[train_masks[name]]
-                for name in TRAIN_SPLITS
-            ],
-            axis=0,
-        )
+    for layer in extraction_layers:
+        X_train = take_layer(train_split["hidden"], train_split["layers"], layer)[train_mask]
         params = fit_probe_arrays(X_train, y_train, seed=args.seed, class_weight=args.class_weight)
         fitted[layer] = params
 
@@ -524,7 +515,7 @@ def train_probe(args):
         splits["cradle_train"]["records"], "cradle_train"
     )
     cradle_val_keep_indices = clean_filter_indices(splits["cradle_val"]["records"], "cradle_val")
-    cradle_train_clean = splits["cradle_train"]["labels"][train_masks["cradle_train"]]
+    cradle_train_clean = train_split["labels"][train_mask]
     train_counts = {
         "total": int(y_train.size),
         "cradle_train": int(cradle_train_clean.size),
@@ -532,8 +523,8 @@ def train_probe(args):
         "cradle_train_clean_records": len(cradle_train_keep_indices),
         "cradle_train_dropped_continuation": len(splits["cradle_train"]["records"])
         - len(cradle_train_keep_indices),
-        "cradle_train_extracted_rows": int(splits["cradle_train"]["hidden"].shape[0]),
-        "cradle_train_used_rows": int(train_masks["cradle_train"].sum()),
+        "cradle_train_extracted_rows": int(train_split["hidden"].shape[0]),
+        "cradle_train_used_rows": int(train_mask.sum()),
         "cradle_train_labeled": int((cradle_train_clean == 1).sum()),
         "cradle_train_clean_negatives": int((cradle_train_clean == 0).sum()),
     }
@@ -557,6 +548,7 @@ def train_probe(args):
         "model_revision": str(model_revision),
         "adapter_revision": str(adapter_revision),
         "layer": int(selected_layer),
+        "extraction_layers": list(extraction_layers),
         "threshold": float(threshold),
         "max_tokens": int(args.max_tokens),
         "format_version": 1,
@@ -569,7 +561,7 @@ def train_probe(args):
             "metric": args.select_metric,
             "score": selected_entry["selection_score"],
             "selected_layer": int(selected_layer),
-            "layers_evaluated": [int(layer) for layer in base_layers.tolist()],
+            "layers_evaluated": list(extraction_layers),
         },
         "val_metrics": {
             "cradle_val": cradle_val_full,
@@ -597,6 +589,7 @@ def train_probe(args):
         "select_metric": args.select_metric,
         "target_fpr": float(args.target_fpr),
         "created": created,
+        "extraction_layers": list(extraction_layers),
         "layers": entries,
         "selected_layer": int(selected_layer),
         "selection_score": selected_entry["selection_score"],

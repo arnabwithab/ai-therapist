@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import random
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -738,7 +739,7 @@ def _normalize_layers(layers):
         if isinstance(layer, bool) or not isinstance(layer, (int, np.integer)):
             return None
         value = int(layer)
-        if value < 0 or value in seen:
+        if value < 0 or value in seen or (values and value < values[-1]):
             return None
         seen.add(value)
         values.append(value)
@@ -746,15 +747,8 @@ def _normalize_layers(layers):
 
 
 def _artifact_extraction_layers(artifact):
-    for key in ("extraction_layers", "layers"):
-        layers = _normalize_layers(artifact.get(key))
-        if layers:
-            return layers
-    selection = artifact.get("selection")
-    if isinstance(selection, dict):
-        layers = _normalize_layers(selection.get("layers_evaluated"))
-        if layers:
-            return layers
+    if "extraction_layers" in artifact:
+        return _normalize_layers(artifact.get("extraction_layers")) or []
     layer = artifact.get("layer")
     if isinstance(layer, (int, np.integer)) and not isinstance(layer, bool):
         value = int(layer)
@@ -772,36 +766,42 @@ def _feature_file_layers(path):
                     raw = raw.reshape(-1)[0] if raw.size else None
                 if raw is not None:
                     meta = json.loads(str(raw))
-                    if isinstance(meta, dict):
-                        layers = _normalize_layers(meta.get("layers"))
-                        if layers:
-                            return layers
+                    if isinstance(meta, dict) and "layers" in meta:
+                        return _normalize_layers(meta.get("layers"))
             if "layers" in data.files:
                 return _normalize_layers(data["layers"])
-    except (OSError, TypeError, ValueError):
+    except (OSError, TypeError, ValueError, EOFError, zipfile.BadZipFile):
         return None
     return None
 
 
 def _resolve_extraction_layers(artifact_meta, features_dir, dataset_names, artifact_layer):
-    for key in ("extraction_layers", "layers"):
-        layers = _normalize_layers(artifact_meta.get(key))
-        if layers:
-            return layers
+    if isinstance(artifact_layer, bool) or not isinstance(artifact_layer, (int, np.integer)):
+        raise ValueError("artifact layer must be a non-negative integer")  # noqa: TRY004
+    layer = int(artifact_layer)
+    if layer < 0:
+        raise ValueError("artifact layer must be a non-negative integer")
+    if "extraction_layers" in artifact_meta:
+        artifact_layers = _normalize_layers(artifact_meta.get("extraction_layers"))
+        if not artifact_layers:
+            raise ValueError(
+                "artifact extraction_layers must be a strictly ascending unique "
+                "list of non-negative integers"
+            )
+        if layer not in artifact_layers:
+            raise ValueError(
+                f"artifact layer {layer} not present in extraction_layers {artifact_layers}"
+            )
+    else:
+        artifact_layers = [layer]
     for name in dataset_names:
-        layers = _feature_file_layers(Path(features_dir) / f"{name}.npz")
-        if layers:
-            return layers
-    selection = artifact_meta.get("selection")
-    if isinstance(selection, dict):
-        layers = _normalize_layers(selection.get("layers_evaluated"))
-        if layers:
-            return layers
-    if isinstance(artifact_layer, (int, np.integer)) and not isinstance(artifact_layer, bool):
-        value = int(artifact_layer)
-        if value >= 0:
-            return [value]
-    return []
+        feature_layers = _feature_file_layers(Path(features_dir) / f"{name}.npz")
+        if feature_layers is not None and feature_layers != artifact_layers:
+            raise ValueError(
+                f"{name}: feature layers {feature_layers} do not match "
+                f"artifact extraction_layers {artifact_layers}"
+            )
+    return artifact_layers
 
 
 def score_with_artifact(artifact, features_dir, dataset_name, records):

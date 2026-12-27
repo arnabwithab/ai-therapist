@@ -34,7 +34,7 @@ DEFAULT_MODEL = "Qwen/Qwen3-1.7B"
 DEFAULT_ADAPTER = "arnabwithab/ai-therapist-qwen3-1.7b-dpo-lora"
 DEFAULT_SERVED_MODEL = "ai-therapist-qwen3-1.7b-dpo"
 DEFAULT_TOKENIZER = "Qwen/Qwen3-1.7B"
-DEFAULT_LAYERS = "18"
+DEFAULT_LAYERS = "4,8,12,16,18,20,24,28"
 DEFAULT_VLLM_URL = "http://127.0.0.1:8000"
 DEFAULT_HIDDEN_DIR = "/dev/shm/crisis_hs"
 DEFAULT_TIMEOUT_S = 60.0
@@ -58,7 +58,7 @@ def validate_timeout_s(timeout_s):
     return value
 
 
-def _require_layers(layers_spec):
+def require_layers(layers_spec):
     if layers_spec is None or isinstance(layers_spec, (str, bytes)):
         raise ValueError(_LAYERS_ERROR)
     try:
@@ -84,6 +84,9 @@ def _require_layers(layers_spec):
     return layers
 
 
+_require_layers = require_layers
+
+
 def read_jsonl(path):
     """Read a JSONL file into a list of dicts."""
     records = []
@@ -96,7 +99,7 @@ def read_jsonl(path):
 
 
 def parse_layers_spec(spec):
-    """Parse comma-separated explicit extraction layer indices (e.g. '12,14,18')."""
+    """Parse strictly ascending comma-separated extraction layer ids (e.g. '12,14,18')."""
     if spec is None or isinstance(spec, (bool, np.bool_)):
         raise ValueError(_LAYERS_ERROR)
     text = str(spec).strip()
@@ -105,22 +108,13 @@ def parse_layers_spec(spec):
     parts = [part.strip() for part in text.split(",")]
     if any(not part for part in parts):
         raise ValueError(_LAYERS_ERROR)
-    layers = []
-    seen = set()
+    parsed = []
     for part in parts:
         try:
-            index = int(part)
+            parsed.append(int(part))
         except ValueError as exc:
             raise ValueError(f"invalid layer index: {part!r}") from exc
-        if index < 0:
-            raise ValueError(f"layer index must be non-negative: {index}")
-        if index in seen:
-            raise ValueError(f"duplicate layer index: {index}")
-        if layers and index < layers[-1]:
-            raise ValueError(f"layers must be strictly ascending: {layers + [index]}")
-        seen.add(index)
-        layers.append(index)
-    return _require_layers(layers)
+    return require_layers(parsed)
 
 
 def sample_indices(n, limit, seed):
@@ -315,7 +309,7 @@ def extract_dataset(
     """Extract (N, L, D) float16 last-prompt-token features for selected records."""
     from src.crisis.format import render_probe_text
 
-    layers = _require_layers(layers_spec)
+    layers = require_layers(layers_spec)
     timeout_s = validate_timeout_s(timeout_s)
     indices = select_record_indices(
         records,

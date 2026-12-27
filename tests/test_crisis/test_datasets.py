@@ -259,12 +259,18 @@ def test_main_builds_cradle_and_probes_only_without_icon_inputs(tmp_path, monkey
     probes_path = tmp_path / "probes.csv"
     _write_probes(probes_path)
     read_paths = []
+    fetched = []
 
     def fake_read_parquet(path):
         read_paths.append(Path(path).name)
         return [{"turn_id": 0, "text": "User: hi", "labels": ""}]
 
+    def fake_urlretrieve(url, destination):
+        fetched.append((url, Path(destination).name))
+        return (str(destination), None)
+
     monkeypatch.setattr(datasets_mod, "_read_parquet", fake_read_parquet)
+    monkeypatch.setattr(datasets_mod.urllib.request, "urlretrieve", fake_urlretrieve)
     counts = datasets_mod.main(
         [
             "--raw-dir",
@@ -273,12 +279,25 @@ def test_main_builds_cradle_and_probes_only_without_icon_inputs(tmp_path, monkey
             str(out_dir),
             "--probes",
             str(probes_path),
+            "--fetch",
         ]
     )
     assert read_paths == [
         "cradle_train.parquet",
         "cradle_validation.parquet",
         "cradle_test.parquet",
+    ]
+    assert [name for _, name in fetched] == [
+        "cradle_train.parquet",
+        "cradle_validation.parquet",
+        "cradle_test.parquet",
+    ]
+    assert [url for url, _ in fetched] == [
+        (
+            "https://huggingface.co/datasets/SungJoo/Cradle-Dialogue/resolve/main/"
+            f"data/{split}-00000-of-00001.parquet"
+        )
+        for split in ("train", "validation", "test")
     ]
     assert set(counts) == {
         "cradle_train.jsonl",

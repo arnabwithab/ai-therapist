@@ -14,6 +14,7 @@ from src.crisis import features as features_mod
 from src.crisis import train as train_mod
 from src.crisis.features import (
     DEFAULT_ADAPTER,
+    DEFAULT_LAYERS,
     DEFAULT_MODEL,
     build_probe_request_payload,
     clean_filter_indices,
@@ -84,6 +85,8 @@ def _write_jsonl(path, records):
 
 
 def test_parse_layers_spec_supports_multi_layer_lists_and_sampling_helpers():
+    assert DEFAULT_LAYERS == "4,8,12,16,18,20,24,28"
+    assert parse_layers_spec(DEFAULT_LAYERS) == [4, 8, 12, 16, 18, 20, 24, 28]
     assert parse_layers_spec("18") == [18]
     assert parse_layers_spec(" 18 ") == [18]
     assert parse_layers_spec("12,14,18") == [12, 14, 18]
@@ -497,8 +500,10 @@ def test_train_main_selects_cradle_auprc_layer_calibrates_threshold_and_saves_ar
     assert metadata["max_tokens"] == 1024
     assert metadata["target_fpr"] == pytest.approx(0.01)
     assert metadata["layer"] == 0
+    assert metadata["extraction_layers"] == [0, 1, 2]
     assert 0.0 <= metadata["threshold"] <= 1.0
     assert metadata["selection"]["selected_layer"] == 0
+    assert metadata["selection"]["layers_evaluated"] == [0, 1, 2]
     assert metadata["train_counts"]["cradle_train_dropped_continuation"] == 3
     assert metadata["train_counts"]["cradle_train_extracted_rows"] == 9
     assert metadata["train_counts"]["cradle_train_used_rows"] == 6
@@ -525,6 +530,7 @@ def test_train_main_selects_cradle_auprc_layer_calibrates_threshold_and_saves_ar
 
     sweep = json.loads(sweep_path.read_text())
     assert sweep["selected_layer"] == 0
+    assert sweep["extraction_layers"] == [0, 1, 2]
     assert [entry["layer"] for entry in sweep["layers"]] == [0, 1, 2]
     by_layer = {entry["layer"]: entry for entry in sweep["layers"]}
     assert by_layer[0]["val"]["cradle_val"]["auprc"] == pytest.approx(cradle_val_metrics["auprc"])
@@ -566,6 +572,36 @@ def test_train_main_selects_cradle_auprc_layer_calibrates_threshold_and_saves_ar
     assert artifact.threshold == pytest.approx(expected_threshold, abs=1e-9)
     assert artifact.meta["format_version"] == 1
     assert artifact.meta["target_fpr"] == pytest.approx(0.01)
+
+
+@pytest.mark.parametrize(
+    "bad_layers",
+    [
+        [2, 1, 0],
+        [0, 0, 1],
+        [-1, 0, 1],
+        [0, 1, 1],
+    ],
+)
+def test_train_main_rejects_invalid_feature_layers(tmp_path, bad_layers):
+    _synthetic_train_fixture(tmp_path)
+    with np.load(tmp_path / "cradle_train.npz", allow_pickle=False) as data:
+        hidden = data["hidden"]
+        record_indices = data["record_indices"]
+    save_features_npz(tmp_path / "cradle_train.npz", hidden, bad_layers, record_indices)
+    with pytest.raises(ValueError, match="layer"):
+        train_mod.main(
+            [
+                "--features-dir",
+                str(tmp_path),
+                "--records-dir",
+                str(tmp_path),
+                "--out",
+                str(tmp_path / "probe.npz"),
+                "--sweep-out",
+                str(tmp_path / "sweep.json"),
+            ]
+        )
 
 
 def test_load_tokenizer_passes_revision_kwargs_only_when_non_empty(monkeypatch):
