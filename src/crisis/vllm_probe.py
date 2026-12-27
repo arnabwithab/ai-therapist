@@ -11,7 +11,7 @@ from uuid import uuid4
 import httpx
 import numpy as np
 
-from src.crisis.features import require_layers
+from src.crisis.features import EXTRACTION_BACKEND, require_layers
 from src.crisis.format import render_probe_text
 from src.crisis.hidden_state_io import (
     cleanup_hidden_states,
@@ -65,6 +65,9 @@ def check_artifact_metadata(meta, model_name, adapter_name):
             raise ValueError(
                 f"probe artifact {key} {recorded!r} does not match required {expected!r}"
             )
+    backend = _clean_meta(meta.get("extraction_backend"))
+    if backend is not None and backend != EXTRACTION_BACKEND:
+        raise ValueError(f"probe artifact unsupported extraction_backend {backend!r}")
 
 
 def _validate_artifact_layer(artifact):

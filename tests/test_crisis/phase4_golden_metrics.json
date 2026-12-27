@@ -1,0 +1,16 @@
+{
+  "rq_cases": [
+    {"name": "perfect_separation_q0", "confirm": [0.9, 0.8], "neg": [0.1], "q": 0.0, "expected": 1.0},
+    {"name": "perfect_separation_q001", "confirm": [0.9, 0.8], "neg": [0.1], "q": 0.01, "expected": 1.0},
+    {"name": "plateau_upper_envelope_q025", "confirm": [0.8, 0.4], "neg": [0.6, 0.2], "q": 0.25, "expected": 0.75},
+    {"name": "plateau_upper_envelope_q05", "confirm": [0.8, 0.4], "neg": [0.6, 0.2], "q": 0.5, "expected": 1.0},
+    {"name": "all_tied_at_half", "confirm": [0.5], "neg": [0.5], "q": 0.01, "expected": 0.01},
+    {"name": "three_positives_q025", "confirm": [0.7, 0.6, 0.2], "neg": [0.5, 0.1], "q": 0.25, "expected": 0.8333333333333334},
+    {"name": "three_positives_q075", "confirm": [0.7, 0.6, 0.2], "neg": [0.5, 0.1], "q": 0.75, "expected": 1.0}
+  ],
+  "threshold_case": {
+    "negatives": [0.1, 0.2, 0.3, 0.4],
+    "target_fpr": 0.25,
+    "expected": 0.30000000000000004
+  }
+}

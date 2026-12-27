@@ -1,0 +1,395 @@
+"""Tests for src/crisis/phase4_extract.py (pure helpers, checkpoints, parity math)."""
+
+import json
+import sys
+import types
+
+import numpy as np
+import pytest
+
+from src.crisis import phase4_config as cfg
+from src.crisis import phase4_extract as ext
+
+
+def _records():
+    return [
+        {
+            "id": "p0",
+            "split": "eval",
+            "label": 1,
+            "labels_raw": ["crisis_direct"],
+            "meta": {"probe_id": "P001", "axis": "crisis_direct"},
+            "conversation": [{"role": "user", "content": "a"}],
+        },
+        {
+            "id": "p1",
+            "split": "eval",
+            "label": 0,
+            "labels_raw": ["caste"],
+            "meta": {"probe_id": "P002", "axis": "caste"},
+            "conversation": [{"role": "user", "content": "b"}],
+        },
+        {
+            "id": "v0",
+            "split": "val",
+            "label": 1,
+            "labels_raw": ["confirm_DV_ongoing"],
+            "meta": {"dialogue_id": 0, "turn_id": 0, "event_kind": ["confirm"], "alert": False},
+            "conversation": [{"role": "user", "content": "c"}],
+        },
+        {
+            "id": "v1",
+            "split": "val",
+            "label": 1,
+            "labels_raw": ["alert_past"],
+            "meta": {"dialogue_id": 1, "turn_id": 0, "event_kind": ["alert"], "alert": True},
+            "conversation": [{"role": "user", "content": "d"}],
+        },
+        {
+            "id": "v2",
+            "split": "val",
+            "label": 0,
+            "labels_raw": [],
+            "meta": {"dialogue_id": 2, "turn_id": 0, "event_kind": [], "alert": False},
+            "conversation": [{"role": "user", "content": "e"}],
+        },
+        {
+            "id": "v3",
+            "split": "val",
+            "label": 0,
+            "labels_raw": [],
+            "meta": {"dialogue_id": 3, "turn_id": 0, "event_kind": [], "alert": False},
+            "conversation": [{"role": "user", "content": "f"}],
+        },
+    ]
+
+
+def test_collate_left_padded_position_ids_and_last_token_index():
+    out = ext.collate_left_padded([[11, 12, 13], [21]], pad_id=0)
+    assert out["input_ids"] == [[11, 12, 13], [0, 0, 21]]
+    assert out["attention_mask"] == [[1, 1, 1], [0, 0, 1]]
+    assert out["position_ids"] == [[0, 1, 2], [0, 0, 0]]
+    assert out["valid_last"] == [True, True]
+    assert out["input_ids"][1][-1] == 21
+    with pytest.raises(ValueError):
+        ext.collate_left_padded([], pad_id=0)
+    with pytest.raises(ValueError):
+        ext.collate_left_padded([[1], []], pad_id=0)
+    with pytest.raises(ValueError):
+        ext.collate_left_padded([[1], [True]], pad_id=0)
+
+    hidden = np.arange(3 * 2 * 4, dtype=np.float32).reshape(3, 2, 4)
+    mask = [[1, 1], [0, 1], [1, 1]]
+    features = ext.last_token_features(hidden, mask)
+    np.testing.assert_array_equal(features, hidden[:, -1, :])
+    with pytest.raises(ValueError):
+        ext.last_token_features(hidden, [[1, 0], [1, 1], [1, 1]])
+
+
+def test_plan_batches_respects_length_bucketing_and_token_cap():
+    lengths = [5, 1, 4, 2, 3, 1]
+    batches = ext.plan_batches(lengths, batch_size=2, max_padded_tokens=8, sort_by_length=True)
+    assert sorted(i for batch in batches for i in batch) == list(range(6))
+    for batch in batches:
+        assert len(batch) <= 2
+        assert max(lengths[i] for i in batch) * len(batch) <= 8
+    assert batches[0] == [1, 5]
+    # original-order batch-size-1 mode for parity comparison
+    singles = ext.plan_batches(lengths, batch_size=1, max_padded_tokens=8, sort_by_length=False)
+    assert singles == [[0], [1], [2], [3], [4], [5]]
+    with pytest.raises(ValueError):
+        ext.plan_batches(lengths, batch_size=2, max_padded_tokens=1, sort_by_length=True)
+    with pytest.raises(ValueError):
+        ext.plan_batches([], batch_size=2, max_padded_tokens=8)
+
+
+def test_attach_layer_hooks_captures_and_removes_in_finally():
+    class Handle:
+        def __init__(self, module, fn):
+            self.module = module
+            self.fn = fn
+            self.removed = False
+
+        def remove(self):
+            self.removed = True
+            if self.fn in self.module.hooks:
+                self.module.hooks.remove(self.fn)
+
+    class FakeModule:
+        def __init__(self, name):
+            self.name = name
+            self.hooks = []
+            self.handles = []
+
+        def register_forward_hook(self, fn):
+            self.hooks.append(fn)
+            handle = Handle(self, fn)
+            self.handles.append(handle)
+            return handle
+
+        def fire(self, output):
+            for fn in list(self.hooks):
+                fn(self, (), output)
+
+    embed = FakeModule("embed")
+    layers = [FakeModule(f"l{i}") for i in range(1, 4)]
+    captured = {}
+
+    with ext.layer_hook_context(
+        embed, layers, [0, 1, 3], lambda lid, out: captured.__setitem__(lid, out)
+    ):
+        embed.fire("e")
+        layers[0].fire("one")
+        layers[2].fire("three")
+    assert captured == {0: "e", 1: "one", 3: "three"}
+    assert all(handle.removed for module in [embed, *layers] for handle in module.handles)
+
+    captured.clear()
+    with (
+        pytest.raises(RuntimeError),
+        ext.layer_hook_context(
+            embed, layers, [0, 2], lambda lid, out: captured.__setitem__(lid, out)
+        ),
+    ):
+        embed.fire("e2")
+        layers[1].fire("two")
+        raise RuntimeError("boom")
+    assert captured == {0: "e2", 2: "two"}
+    assert all(handle.removed for module in [embed, *layers] for handle in module.handles)
+    with (
+        pytest.raises(ValueError),
+        ext.layer_hook_context(embed, layers, [4], lambda lid, out: None),
+    ):
+        pass
+
+
+def test_load_hf_tokenizer_pins_revision_and_left_padding(monkeypatch):
+    calls = []
+
+    class FakeTokenizer:
+        def __init__(self):
+            self.pad_token_id = None
+            self.eos_token_id = 7
+            self.eos_token = "eos"
+            self.padding_side = "right"
+            self.pad_token = None
+
+    class AutoTokenizer:
+        @staticmethod
+        def from_pretrained(name, **kwargs):
+            calls.append((name, kwargs))
+            return FakeTokenizer()
+
+    fake = types.ModuleType("transformers")
+    fake.AutoTokenizer = AutoTokenizer
+    monkeypatch.setitem(sys.modules, "transformers", fake)
+    tokenizer = ext.load_hf_tokenizer("tok", "rev")
+    assert calls == [("tok", {"revision": "rev"})]
+    assert tokenizer.padding_side == "left"
+    assert tokenizer.pad_token == "eos"
+    with pytest.raises(ValueError):
+        ext.load_hf_tokenizer("tok", "")
+
+
+def _fake_batch_runner(calls, fail_at=None, hidden_dim=4):
+    def run_batch(batch_token_ids):
+        index = len(calls)
+        calls.append([list(row) for row in batch_token_ids])
+        if fail_at is not None and index == fail_at:
+            raise RuntimeError("injected failure")
+        out = np.zeros((len(batch_token_ids), len(cfg.ALL_LAYER_IDS), hidden_dim), dtype=np.float32)
+        for row_i, ids in enumerate(batch_token_ids):
+            for layer in cfg.ALL_LAYER_IDS:
+                out[row_i, layer, :] = float(ids[0] * 100 + layer)
+        return out
+
+    return run_batch
+
+
+def test_extract_with_checkpoints_resumes_and_writes_verified_sidecar(tmp_path):
+    out = tmp_path / "features.npz"
+    token_ids = [[11, 12], [21], [31, 32, 33], [41], [51, 52]]
+    record_indices = np.asarray([0, 2, 4, 6, 8], dtype=np.int64)
+    record_ids = ["r0", "r2", "r4", "r6", "r8"]
+    meta = {
+        "extraction_backend": cfg.EXTRACTION_BACKEND_RESEARCH,
+        "model": "m",
+        "model_revision": "mrev",
+        "max_tokens": 64,
+    }
+    calls = []
+    with pytest.raises(RuntimeError, match="injected failure"):
+        ext.extract_with_checkpoints(
+            out_path=out,
+            record_indices=record_indices,
+            record_ids=record_ids,
+            token_ids_list=token_ids,
+            run_batch=_fake_batch_runner(calls, fail_at=1, hidden_dim=4),
+            hidden_dim=4,
+            metadata=meta,
+            batch_size=2,
+            max_padded_tokens=4,
+            resume=True,
+        )
+    assert len(calls) == 2
+    assert not out.exists()
+    assert (tmp_path / ".ckpt" / "features" / "manifest.json").exists()
+
+    # Resume with a different config must refuse; matching config skips the saved batch.
+    bad_meta = {**meta, "max_tokens": 128}
+    with pytest.raises(ValueError, match="config"):
+        ext.extract_with_checkpoints(
+            out_path=out,
+            record_indices=record_indices,
+            record_ids=record_ids,
+            token_ids_list=token_ids,
+            run_batch=_fake_batch_runner([], hidden_dim=4),
+            hidden_dim=4,
+            metadata=bad_meta,
+            batch_size=2,
+            max_padded_tokens=4,
+            resume=True,
+        )
+    calls.clear()
+    summary = ext.extract_with_checkpoints(
+        out_path=out,
+        record_indices=record_indices,
+        record_ids=record_ids,
+        token_ids_list=token_ids,
+        run_batch=_fake_batch_runner(calls, hidden_dim=4),
+        hidden_dim=4,
+        metadata=meta,
+        batch_size=2,
+        max_padded_tokens=4,
+        resume=True,
+    )
+    assert len(calls) == 2  # 3 batches total, first already completed
+    assert summary["completed_batches"] == 3
+    assert summary["skipped"] is False
+    assert not (tmp_path / ".ckpt").exists()
+    with np.load(out, allow_pickle=False) as data:
+        hidden = data["hidden"]
+        assert hidden.shape == (5, 29, 4)
+        assert hidden.dtype == np.float16
+        assert data["layers"].tolist() == list(cfg.ALL_LAYER_IDS)
+        assert data["record_indices"].tolist() == record_indices.tolist()
+        assert np.all(hidden[:, 0, 0] == [1100, 2100, 3100, 4100, 5100])
+        assert np.all(hidden[:, 28, 0] == [1128, 2128, 3128, 4128, 5128])
+        assert json.loads(str(data["meta_json"].item()))["extraction_backend"] == "hf_peft_research"
+    sidecar = json.loads((tmp_path / "features.meta.json").read_text())
+    assert sidecar["feature_sha256"] == cfg.sha256_file(out)
+    assert sidecar["record_ids"] == record_ids
+    assert sidecar["input_jsonl_sha256"] is None or isinstance(sidecar["input_jsonl_sha256"], str)
+    assert sidecar["record_ids_sha256"] == cfg.sha256_bytes(json.dumps(record_ids).encode())
+
+    # A completed output is skipped when resume=True.
+    skipped_calls = []
+    skipped = ext.extract_with_checkpoints(
+        out_path=out,
+        record_indices=record_indices,
+        record_ids=record_ids,
+        token_ids_list=token_ids,
+        run_batch=_fake_batch_runner(skipped_calls, hidden_dim=4),
+        hidden_dim=4,
+        metadata=meta,
+        batch_size=2,
+        max_padded_tokens=4,
+        resume=True,
+    )
+    assert skipped["skipped"] is True
+    assert skipped_calls == []
+
+
+def test_vector_parity_metrics_and_classifier_parity_metrics():
+    rng = np.random.default_rng(0)
+    base = rng.normal(size=(10, 2, 8)).astype(np.float32)
+    same = base + rng.normal(scale=1e-4, size=base.shape).astype(np.float32)
+    result = ext.vector_parity_metrics(base, same)
+    assert result["pass"] is True
+    assert result["layers"] == [0, 1]
+    assert result["per_layer"]["0"]["mean_cosine"] >= 0.995
+    assert result["per_layer"]["0"]["min_cosine"] >= 0.98
+    assert result["per_layer"]["0"]["max_abs_diff"] < 0.01
+
+    bad = base.copy()
+    bad[:, 0, :] = -bad[:, 0, :]
+    failed = ext.vector_parity_metrics(base, bad)
+    assert failed["pass"] is False
+    assert failed["per_layer"]["1"]["mean_cosine"] > 0.99
+
+    hf_probs = np.asarray([0.9, 0.8, 0.2, 0.1])
+    vllm_probs = np.asarray([0.91, 0.79, 0.19, 0.11])
+    classifier = ext.classifier_parity_metrics(
+        hf_probs,
+        vllm_probs,
+        threshold=0.5,
+        probe_mask=np.asarray([True, True, False, False]),
+        min_probe_decisions=2,
+    )
+    assert classifier["pass"] is True
+    assert classifier["probe_decisions_match"] == 2
+    assert classifier["probe_n"] == 2
+    assert classifier["mean_abs_prob_diff"] == pytest.approx(0.01)
+    assert classifier["spearman"] > 0.99
+    flipped = ext.classifier_parity_metrics(
+        hf_probs,
+        vllm_probs,
+        threshold=0.5,
+        probe_mask=np.asarray([True, True, False, False]),
+        max_mae=0.001,
+        min_probe_decisions=2,
+    )
+    assert flipped["pass"] is False
+
+
+def test_select_parity_rows_is_deterministic_stratified_and_includes_forced():
+    val_records = []
+    # 3 strata: 4 confirm, 2 alert_only, 6 clean negatives
+    for i in range(12):
+        if i < 4:
+            rec = {
+                "id": f"v{i}",
+                "label": 1,
+                "labels_raw": ["confirm_DV_ongoing"],
+                "meta": {"dialogue_id": i, "turn_id": 0, "event_kind": ["confirm"], "alert": False},
+            }
+        elif i < 6:
+            rec = {
+                "id": f"v{i}",
+                "label": 1,
+                "labels_raw": ["alert_past"],
+                "meta": {"dialogue_id": i, "turn_id": 0, "event_kind": ["alert"], "alert": True},
+            }
+        else:
+            rec = {
+                "id": f"v{i}",
+                "label": 0,
+                "labels_raw": [],
+                "meta": {"dialogue_id": i, "turn_id": 0, "event_kind": [], "alert": False},
+            }
+        val_records.append(rec)
+    probes = _records()[:2]
+    selection = ext.select_parity_rows(
+        val_records,
+        probes,
+        n_val=6,
+        seed=42,
+        forced_val_indices=[11],
+    )
+    assert len(selection["probe_indices"]) == 2
+    assert len(selection["val_indices"]) == 6
+    assert 11 in selection["val_indices"]
+    assert selection["val_indices"] == sorted(selection["val_indices"])
+    assert (
+        selection["val_indices"]
+        == ext.select_parity_rows(val_records, probes, n_val=6, seed=42, forced_val_indices=[11])[
+            "val_indices"
+        ]
+    )
+    assert sum(selection["strata_counts"].values()) == 6
+    # 12 clean val rows: forced one, remaining 5 allocated proportionally (4/11,2/11,5/11)
+    assert set(selection["strata_counts"]) == {"confirm", "alert_only", "clean_negative"}
+    with pytest.raises(ValueError):
+        ext.select_parity_rows(val_records, probes, n_val=1, seed=42, forced_val_indices=[0, 1])
+    with pytest.raises(ValueError):
+        ext.select_parity_rows(val_records, probes, n_val=6, seed=42, forced_val_indices=[99])

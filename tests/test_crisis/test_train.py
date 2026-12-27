@@ -1346,3 +1346,35 @@ def test_features_main_sweeps_hidden_dir_after_success_only(tmp_path, monkeypatc
     with pytest.raises(RuntimeError):
         features_mod.main(argv)
     assert sweep_calls == []
+
+
+@pytest.mark.parametrize("backend", [None, "vllm_extract_hidden_states"])
+def test_resolve_feature_provenance_accepts_vllm_or_legacy_backend(backend):
+    meta = {
+        "model": DEFAULT_MODEL,
+        "adapter": DEFAULT_ADAPTER,
+        "model_revision": "feat-mrev",
+        "adapter_revision": "feat-arev",
+        "max_tokens": 1024,
+        "format_version": 1,
+    }
+    if backend is not None:
+        meta["extraction_backend"] = backend
+    assert resolve_feature_provenance({"cradle_train": {"meta": meta}}, "", "") == (
+        "feat-mrev",
+        "feat-arev",
+    )
+
+
+def test_resolve_feature_provenance_rejects_research_backend():
+    meta = {
+        "model": DEFAULT_MODEL,
+        "adapter": DEFAULT_ADAPTER,
+        "model_revision": "feat-mrev",
+        "adapter_revision": "feat-arev",
+        "max_tokens": 1024,
+        "format_version": 1,
+        "extraction_backend": "hf_peft_research",
+    }
+    with pytest.raises(ValueError, match="extraction_backend"):
+        resolve_feature_provenance({"cradle_train": {"meta": meta}}, "", "")

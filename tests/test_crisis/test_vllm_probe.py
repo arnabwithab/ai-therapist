@@ -895,3 +895,17 @@ def test_module_has_no_torch_or_peft_imports():
     source = Path(vllm_probe.__file__).read_text()
     for banned in ("import torch", "from torch", "peft", "AutoModel"):
         assert banned not in source
+
+
+def test_check_artifact_metadata_accepts_vllm_or_legacy_backend():
+    for backend in (None, "vllm_extract_hidden_states"):
+        meta = _metadata()
+        if backend is not None:
+            meta["extraction_backend"] = backend
+        vllm_probe.check_artifact_metadata(meta, MODEL, "adapter-a")
+
+
+def test_check_artifact_metadata_rejects_research_backend():
+    meta = _metadata(extraction_backend="hf_peft_research")
+    with pytest.raises(ValueError, match="extraction_backend"):
+        vllm_probe.check_artifact_metadata(meta, MODEL, "adapter-a")

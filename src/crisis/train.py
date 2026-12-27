@@ -12,6 +12,7 @@ import numpy as np
 from src.crisis.features import (
     DEFAULT_ADAPTER,
     DEFAULT_MODEL,
+    EXTRACTION_BACKEND,
     clean_filter_indices,
     read_jsonl,
     require_layers,
@@ -395,6 +396,9 @@ def resolve_feature_provenance(splits, model_revision, adapter_revision):
             raise ValueError(
                 f"{name}: unsupported feature format_version " f"{meta.get('format_version')!r}"
             )
+        backend = meta.get("extraction_backend")
+        if backend is not None and backend != EXTRACTION_BACKEND:
+            raise ValueError(f"{name}: unsupported extraction_backend {backend!r}")
         for key in ("model_revision", "adapter_revision"):
             value = meta.get(key)
             if not isinstance(value, str) or not value.strip():

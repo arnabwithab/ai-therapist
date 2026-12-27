@@ -1,0 +1,227 @@
+"""Tests for src/crisis/phase4_config.py (lock, hash, commit, and attempt-log gates)."""
+
+import json
+import subprocess
+
+import pytest
+
+from src.crisis import phase4_config as cfg
+
+
+def _git(repo, *args):
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+
+def _init_repo(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    return repo
+
+
+def _lock_payload(config_path, code_commit, feature_hashes):
+    return {
+        "schema_version": 1,
+        "created_utc": "2026-12-27T00:00:00+00:00",
+        "phase4_code_commit": code_commit,
+        "phase4_config_sha256": cfg.sha256_file(config_path),
+        "pre_existing_feature_hashes": feature_hashes,
+        "include_candidate_2": False,
+        "candidate_1": {
+            "layer": 20,
+            "extraction_layers": [4, 8, 12, 16, 18, 20, 24, 28],
+            "backend": "vllm_extract_hidden_states",
+            "C": 1.0,
+            "standardization": "train_only_vllm_train",
+            "threshold_rule": "val_clean_neg_fpr_0.01",
+        },
+        "candidate_2": None,
+        "p0_bakeoff_definitions": {"controls": ["tfidf"]},
+        "h2_manifest": {
+            "L_star": 12,
+            "directions": ["delta_mu"],
+            "random_seeds": [42, 43, 44],
+            "alpha_grid": [0.0, 0.25, 0.5, 1.0],
+            "random_layers": [5, 9],
+            "endpoint": "layer28_refit_auprc",
+            "verdict_rules": "phase4_plan_section3",
+            "val_screen_rules": "phase4_plan_section6",
+        },
+    }
+
+
+def _make_committed_lock(tmp_path, *, feature_rel="features/train.npz", feature_bytes=b"abc"):
+    repo = _init_repo(tmp_path)
+    config_rel = "src/crisis/phase4_config.py"
+    config_path = repo / config_rel
+    config_path.parent.mkdir(parents=True)
+    config_path.write_text("# test config\n", encoding="utf-8")
+    feature_path = repo / feature_rel
+    feature_path.parent.mkdir(parents=True)
+    feature_path.write_bytes(feature_bytes)
+    _git(repo, "add", config_rel, feature_rel)
+    _git(repo, "commit", "-m", "init")
+    commit = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    data_dir = repo / "data" / "phase4"
+    data_dir.mkdir(parents=True)
+    lock = _lock_payload(
+        config_path,
+        commit,
+        {feature_rel: cfg.sha256_bytes(feature_bytes)},
+    )
+    lock_path = data_dir / cfg.CANDIDATE_LOCK_FILENAME
+    lock_path.write_text(json.dumps(lock), encoding="utf-8")
+    hash_path = data_dir / cfg.CANDIDATE_LOCK_HASH_FILENAME
+    hash_path.write_text(f"{cfg.sha256_file(lock_path)}  {cfg.CANDIDATE_LOCK_FILENAME}\n")
+    _git(repo, "add", "-f", str(lock_path.relative_to(repo)), str(hash_path.relative_to(repo)))
+    _git(repo, "commit", "-m", "lock")
+    return repo, data_dir, lock_path, hash_path, config_path
+
+
+def test_baseline_constants_match_committed_layer20_contract():
+    assert cfg.BASELINE_LAYER == 20
+    assert cfg.BASELINE_EXTRACTION_LAYERS == (4, 8, 12, 16, 18, 20, 24, 28)
+    assert cfg.BASELINE_THRESHOLD == pytest.approx(0.9989014897568876)
+    assert cfg.BASELINE_TEST_TARGETS["confirm_k"] == 203
+    assert cfg.BASELINE_TEST_TARGETS["n_confirm_all"] == 479
+    assert cfg.BASELINE_TEST_TARGETS["n_clean"] == 1958
+    assert cfg.BASELINE_FEATURE_SHA256["cradle_train"].startswith("c507d6")
+    assert cfg.NEAR_DUP_WORD_NGRAM == 13
+    assert cfg.NEAR_DUP_EMBED_REVISION == "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"
+
+
+def test_require_test_unlock_baseline_reproduction_logs_append_only(tmp_path):
+    data_dir = tmp_path / "data"
+    result = cfg.require_test_unlock(
+        "baseline_reproduction",
+        stage="p0a",
+        data_dir=data_dir,
+        repo_root=tmp_path,
+        baseline_parameters=dict(cfg.BASELINE_RECIPE),
+        details={"note": "first"},
+    )
+    assert result["purpose"] == "baseline_reproduction"
+    assert result["lock"] is None
+    assert result["lock_hash"] is None
+    cfg.append_test_attempt(data_dir, {"attempt_id": "outcome", "outcome": "pass"})
+    lines = (data_dir / cfg.ATTEMPTS_FILENAME).read_text().splitlines()
+    assert len(lines) == 2
+    first = json.loads(lines[0])
+    assert first["purpose"] == "baseline_reproduction"
+    assert first["lock_hash"] is None
+    assert first["details"] == {"note": "first"}
+    assert json.loads(lines[1])["outcome"] == "pass"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"purpose": "other", "stage": "x"},
+        {"purpose": "baseline_reproduction", "stage": "x", "candidate_parameters": {"C": 1}},
+        {
+            "purpose": "baseline_reproduction",
+            "stage": "x",
+            "baseline_parameters": {**cfg.BASELINE_RECIPE, "layer": 18},
+        },
+        {"purpose": "locked_eval", "stage": "x"},
+    ],
+)
+def test_require_test_unlock_refuses_invalid_or_unlocked_calls(tmp_path, kwargs):
+    with pytest.raises(cfg.Phase4LockError):
+        cfg.require_test_unlock(
+            kwargs.pop("purpose"),
+            data_dir=tmp_path / "data",
+            repo_root=tmp_path,
+            **kwargs,
+        )
+    assert not (tmp_path / "data" / cfg.ATTEMPTS_FILENAME).exists()
+
+
+def test_verify_candidate_lock_accepts_committed_lock_and_require_logs_hash(tmp_path):
+    repo, data_dir, lock_path, _, config_path = _make_committed_lock(tmp_path)
+    lock, lock_hash = cfg.verify_candidate_lock(
+        data_dir=data_dir,
+        repo_root=repo,
+        config_path=config_path,
+    )
+    assert lock_hash == cfg.sha256_file(lock_path)
+    assert lock["candidate_1"]["layer"] == 20
+    result = cfg.require_test_unlock(
+        "locked_eval",
+        stage="p3",
+        data_dir=data_dir,
+        repo_root=repo,
+        config_path=config_path,
+        arms=["candidate_1"],
+    )
+    assert result["lock_hash"] == lock_hash
+    entry = json.loads((data_dir / cfg.ATTEMPTS_FILENAME).read_text().splitlines()[0])
+    assert entry["lock_hash"] == lock_hash
+    assert entry["arms"] == ["candidate_1"]
+
+
+def test_verify_candidate_lock_rejects_uncommitted_or_tampered_artifacts(tmp_path):
+    repo, data_dir, lock_path, _hash_path, config_path = _make_committed_lock(tmp_path)
+    lock_path.write_text(lock_path.read_text() + "\n", encoding="utf-8")
+    with pytest.raises(cfg.Phase4LockError, match="sha256|HEAD|committed|differs"):
+        cfg.verify_candidate_lock(data_dir=data_dir, repo_root=repo, config_path=config_path)
+
+    repo2, data_dir2, _lock_path2, _, config_path2 = _make_committed_lock(tmp_path / "b")
+    _git(repo2, "reset", "--soft", "HEAD~1")
+    with pytest.raises(cfg.Phase4LockError):
+        cfg.verify_candidate_lock(data_dir=data_dir2, repo_root=repo2, config_path=config_path2)
+
+
+def test_verify_candidate_lock_rejects_missing_or_mismatched_feature_hashes(tmp_path):
+    repo, data_dir, _, _, config_path = _make_committed_lock(tmp_path)
+    feature_path = repo / "features" / "train.npz"
+    feature_path.write_bytes(b"changed")
+    with pytest.raises(cfg.Phase4LockError, match="hash mismatch"):
+        cfg.verify_candidate_lock(data_dir=data_dir, repo_root=repo, config_path=config_path)
+    feature_path.unlink()
+    with pytest.raises(cfg.Phase4LockError, match="missing"):
+        cfg.verify_candidate_lock(data_dir=data_dir, repo_root=repo, config_path=config_path)
+
+
+def test_verify_candidate_lock_rejects_config_drift_and_bad_commit(tmp_path):
+    repo, data_dir, _lock_path, _, config_path = _make_committed_lock(tmp_path)
+    config_path.write_text("# changed config\n", encoding="utf-8")
+    with pytest.raises(cfg.Phase4LockError, match="phase4_config.py hash"):
+        cfg.verify_candidate_lock(data_dir=data_dir, repo_root=repo, config_path=config_path)
+
+    repo2, data_dir2, lock_path2, hash_path2, config_path2 = _make_committed_lock(tmp_path / "b")
+    lock = json.loads(lock_path2.read_text())
+    lock["phase4_code_commit"] = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+    lock_path2.write_text(json.dumps(lock), encoding="utf-8")
+    hash_path2.write_text(f"{cfg.sha256_file(lock_path2)}  {cfg.CANDIDATE_LOCK_FILENAME}\n")
+    _git(repo2, "add", "-f", str(lock_path2.relative_to(repo2)), str(hash_path2.relative_to(repo2)))
+    _git(repo2, "commit", "-m", "bad commit")
+    with pytest.raises(cfg.Phase4LockError, match="ancestor"):
+        cfg.verify_candidate_lock(data_dir=data_dir2, repo_root=repo2, config_path=config_path2)
+
+
+def test_validate_candidate_lock_rejects_inconsistent_candidate_2_and_h2(tmp_path):
+    _repo, _data_dir, lock_path, _, _config_path = _make_committed_lock(tmp_path)
+    lock = json.loads(lock_path.read_text())
+    lock["include_candidate_2"] = True
+    with pytest.raises(ValueError, match="candidate_2"):
+        cfg.validate_candidate_lock(lock)
+    lock = json.loads(lock_path.read_text())
+    lock["candidate_1"]["extraction_layers"] = [4, 8]
+    with pytest.raises(ValueError, match="baseline layer 20"):
+        cfg.validate_candidate_lock(lock)
+    lock = json.loads(lock_path.read_text())
+    lock["h2_manifest"]["L_star"] = 27
+    with pytest.raises(ValueError, match="1..26"):
+        cfg.validate_candidate_lock(lock)
+    lock = json.loads(lock_path.read_text())
+    del lock["h2_manifest"]["verdict_rules"]
+    with pytest.raises(ValueError, match="verdict_rules"):
+        cfg.validate_candidate_lock(lock)

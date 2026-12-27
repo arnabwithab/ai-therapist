@@ -4,10 +4,10 @@
   "summary": {
     "total": 27,
     "completed": 26,
-    "in_progress": 0,
-    "planned": 1,
+    "in_progress": 1,
+    "planned": 0,
     "deferred": 0,
-    "tests_passing": 498,
+    "tests_passing": 531,
     "tests_failing": 0,
     "tests_missing": 0
   },
@@ -1137,20 +1137,25 @@
       "id": "F030",
       "name": "Phase 4 — layer-wise crisis probing and probe-direction interventions (F029 extension)",
       "description": "Research plan extending F029: offline HF/PEFT all-layer hidden-state extraction (29 indices 0..28), CRADLE-only layer-wise probe curve with nuisance/lexical/history/permutation/alternate-pooling controls, and a gated gate-track revisit of single-layer candidate selection (plus optional/deferred probe-direction ablation diagnostic). No production change unless a pre-registered candidate beats the current CRADLE-only multi-layer layer-20 baseline on CRADLE test with harm bounds; no retraining; no vLLM production layer-list expansion.",
-      "status": "planned",
+      "status": "in_progress",
       "priority": "medium",
       "module": "src/crisis",
       "design_doc": "docs/phase4-plan.md",
       "tests": {
-        "status": "planned",
-        "files": [],
-        "notes": "Plan only; not implemented. Planned CPU-only test modules listed in docs/phase4-plan.md §8: phase4_config/baselines/extract/sweep/eval (+ optional phase4_directions/ablate only if P2 opted in)."
+        "status": "in_progress",
+        "files": [
+          "tests/test_crisis/test_phase4_config.py",
+          "tests/test_crisis/test_phase4_baselines.py",
+          "tests/test_crisis/test_phase4_extract.py",
+          "tests/test_crisis/phase4_golden_metrics.json"
+        ],
+        "notes": "P0 CPU tests green (531 passed overall, 1 skipped). Remote P0a baseline reproduction passes exactly; bakeoff (embedding audit skipped first run) val margin=True (AUPRC +0.0246 CI [0.0033,0.0462]; R_q +0.236 CI [0.0127,0.3414]). P0b parity pending."
       },
       "subtasks": [
         {
           "id": "F030-1",
           "name": "P0a/P0b — CRADLE-only baseline reproduction (current layer-20 multi-layer baseline) + val bake-off + HF/PEFT all-layer extractor parity gate",
-          "status": "planned"
+          "status": "in_progress"
         },
         {
           "id": "F030-2",

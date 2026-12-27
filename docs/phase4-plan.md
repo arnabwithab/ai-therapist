@@ -67,11 +67,15 @@ route to a product change.**
   and (b) the P0b extractor-equivalence gate comparing fixed-classifier decisions on
   identical frozen rows for HF vs vLLM (can halt/fix backend extraction only).
 - No weight orthogonalization, no serving of an ablated model, no vLLM activation hooks,
-  no expansion of the production vLLM extraction-layer list (`CRISIS_LAYERS` is the
-  current 8-layer `[4,8,12,16,18,20,24,28]`; all-29-layer work is offline HF/PEFT
-  research), no new format-v2 multi-layer concat artifact, and no relaxation of
-  `features.py`/`vllm_probe.py` production guards. Weight edits and concat serving
-  artifacts are future work requiring separate approval and validation.
+  no automatic/steady-state expansion of the production vLLM extraction-layer list
+  (`CRISIS_LAYERS` stays the current 8-layer `[4,8,12,16,18,20,24,28]`; all-29-layer work
+  is offline HF/PEFT research), no new format-v2 multi-layer concat artifact, and no
+  relaxation of `features.py`/`vllm_probe.py` production guards (the only production
+  edits are the two narrow `extraction_backend` rejection guards in §4.2). A promoted
+  single-layer candidate whose layer is outside the 8-layer list requires a separately
+  reviewed `CRISIS_LAYERS`/artifact list update per §7 (not an architecture change).
+  Weight edits and concat serving artifacts are future work requiring separate approval
+  and validation.
 - No LEACE/INLP/k-subspace erasure experiments in phase 4: single-direction Δμ (primary)
   and LR (comparator) plus random/shuffled controls are the bounded scope. If a
   single-direction ablation fails, report the negative result rather than expanding the
@@ -143,7 +147,8 @@ never copy one layer's vector to another.
   0.9704), threshold **0.9989014897568876** at 1% val clean-negative FPR (9/928 = 0.97%,
   val recall 63.3%); tracked artifact `eval/crisis_probe/probe.{npz,json}` with
   `extraction_layers`. Held-out current numbers to reproduce: test AUROC 0.932 / AUPRC
-  0.884 (confirm-only 0.950 / 0.881); confirm recall 42.4% (203/479), overall recall 35.0%
+  0.884 (tracked report's "confirm-only" block uses confirm-all n=479: 0.950 / 0.881;
+  strict confirm∧¬alert n=468 is reported separately as phase-4 `confirm_only`); confirm recall 42.4% (203/479), overall recall 35.0%
   (248/708), alert recall 21.7% (52/240); clean-negative FPR 1.04% (13/1250), continuation
   FPR 11.8% (303/2569), TPR@0.5/1/5% FPR 25.1/34.6/64.3%; dialogue confirm 48.1%
   (202/420), any-flag 63.8% (268/420), alert-only 30.0% (6/20), no-label dialogue FPR
@@ -152,7 +157,7 @@ never copy one layer's vector to another.
   recall 28.4%, dialogue confirm 28.1%, no-label dialogue FPR 1.3%, frozen crisis 0/17,
   cultural 0/75. §10.3 layer-18 single-layer CRADLE-only (threshold 0.999405, AUROC 0.930
   / AUPRC 0.872, confirm 44.9%, frozen 2/17) and §10.2 CRADLE+ICON layer-18 (threshold
-  0.994648, frozen 1/17) are **historical**, not the phase-4 baseline. **CRADLE test is a
+  0.994648, frozen 0/17) are **historical**, not the phase-4 baseline. **CRADLE test is a
   reused public benchmark** (tracked F029, historical runs and current layer-20 report
   already use it), not an untouched holdout; say so wherever test results appear and
   report prior test uses.
@@ -163,12 +168,17 @@ never copy one layer's vector to another.
   existing cached 8-layer vLLM features if provenance/hashes verify, else re-extract via
   the current 8-layer single-load vLLM path into `data/crisis/phase4/`; never overwrite
   tracked F029 artifacts/reports. Implement new phase-4 loaders/evaluators inside
-  `src/crisis/phase4_*.py` (leave `train.py`, `eval_probe.py`, `features.py`,
-  `vllm_probe.py` and `eval/` untouched). Encode current targets in `phase4_config.py`:
+  `src/crisis/phase4_*.py`; keep `features.py`, `eval_probe.py` and `eval/` unchanged,
+  and allow only the two narrow production backend-rejection guards required by §4.2 in
+  `train.py` (`resolve_feature_provenance`) and `vllm_probe.py`
+  (`check_artifact_metadata`). Encode current targets in `phase4_config.py`:
   tolerances on the verified clean row set are AUROC/AUPRC ±0.002, confirm-all recall
   ±1.0pp, exact frozen counts (crisis 2/17, neutral 0/8, cultural 0/75), and threshold
   ±1e-6 vs 0.9989014897568876 **only** when the cached 8-layer feature SHA-256 equals the
-  reference cache hash. If features are re-extracted (hash differs), report threshold
+  reference cache hash (all four cache npz and record JSONL SHA-256 values are pinned in
+  `phase4_config.py`). The threshold operator is pinned to `threshold_at_fpr` from
+  `src/crisis/train.py` (floor(q*n), `np.nextafter`, clamp `[0,1]`); the baseline refit
+  threshold is compared, not a value copied from `probe.json`. If features are re-extracted (hash differs), report threshold
   delta and gate on AUROC/AUPRC/recall tolerances plus achieved val FPR in [0.008, 0.012].
   Actual reproduction writes `baseline_reproduction.json`; mismatch exits non-zero and
   stops before P1. CPU `make test` unit tests check metric math only on small committed
@@ -199,12 +209,16 @@ never copy one layer's vector to another.
   measured and recorded in P0; test 2,569) are excluded from training and primary
   metrics. Continuation FPR is a separate descriptive slice `P(score ≥ t | continuation
   turn)` at that model's own val threshold. In P0, also verify and record which row set
-  produced current 0.932/0.884 before lock. Verify dialogue IDs are disjoint across
-  train/val/test (add a test). Near-duplicate audit constants are fixed in
-  `phase4_config.py` before running (word 13-gram overlap rule, embedding model + exact
-  revision + cosine threshold, not "as in protocol" prose; record hashes). Action:
-  primary results unchanged, plus sensitivity refit excluding train records with shared
-  13-gram overlap or cosine ≥ threshold against val/test/probes, reporting overlap counts.
+  produced current 0.932/0.884 before lock. `parse_cradle_rows` assigns `dialogue_id`
+  separately per split (each starts at 0), so the cross-split dialogue key is
+  `(split, dialogue_id)` and global record-ID uniqueness is verified separately (both
+  tested). Near-duplicate audit constants are fixed in `phase4_config.py` before running
+  (word 13-gram overlap rule, embedding model + exact revision + cosine threshold, not
+  "as in protocol" prose; record hashes). Action: primary results unchanged, plus
+  sensitivity refit excluding train records with shared 13-gram overlap or cosine ≥
+  threshold against val/test/probes, reporting overlap counts. Pre-lock P0a reports val
+  overlap counts and the val-only sensitivity refit; test-label sensitivity scoring runs
+  only inside `locked_eval` (a refit is not covered by `baseline_reproduction`).
 - **Locked evaluation sets and slice reporting:** CRADLE val for all layer/hyperparameter/
   threshold selection. CRADLE test is an already-reused public benchmark, not an
   untouched holdout; phase 4 permits only locked test unblindings (fixed-parameter
@@ -317,9 +331,11 @@ P2 is an optional fragility/necessity screen, not an expected causal win.
 - **Primary confirmatory estimand (candidate 1 only):** `R_q(s, q=0.01)` on clean rows =
   confirm-turn recall at empirical clean-negative FPR `q`, computed by linear
   interpolation over the curve of `(FPR(t) = mean_{clean neg}(s ≥ t), R_conf(t) =
-  mean_{confirm-all}(s ≥ t))` across unique scores (collapse points with identical FPR
-  to their mean R_conf, include closed endpoints `(0,0)` and `(1,1)`; `>=` rule fixed and
-  unit-tested in config). Recall uses `confirm-all` (n=479 test, verified in P0 per §2);
+  mean_{confirm-all}(s ≥ t))` across unique scores of confirm-all ∪ clean negatives;
+  points with identical FPR collapse to the maximum R_conf (upper envelope; not a mean,
+  so multiplicity of positive-only thresholds cannot dilute recall), closed endpoints
+  `(0,0)` and `(1,1)` are included, and the `>=` rule plus tie/endpoint behavior are
+  unit-tested in config. Recall uses `confirm-all` (n=479 test, verified in P0 per §2);
   FPR uses clean negatives only (alert-only positives enter neither denominator).
   `R_q` is an operating-point/ranking metric computed on test clean rows, not a deployed
   cutoff. `ΔR = R_q(candidate 1) −
@@ -330,7 +346,7 @@ P2 is an optional fragility/necessity screen, not an expected causal win.
   two-sided **percentile** 95% CI of `ΔR`. Primary success requires this CI to exclude 0
   **and** both harm bounds to hold at point estimates. This operating-point comparison
   prevents a recall "gain" caused solely by test FPR drift (val 1% thresholds sit near
-  9/928 negatives; tracked F029 landed at ~1.4% test FPR).
+  9/928 negatives; tracked F029 landed at 1.04% test FPR, 13/1,250).
 - **Deployment check (non-primary):** recall and FPR at each model's own 1% val-calibrated
   threshold `t` (`score ≥ t`, identical rule in config, verified by unit test). In each
   of ≥2,000 replicates, resample val dialogues and test dialogues independently (disjoint
@@ -347,7 +363,7 @@ P2 is an optional fragility/necessity screen, not an expected causal win.
   candidate 2 harm bounds are descriptive only.
 - **Secondary:** dialogue confirm recall (flag at/before first confirm), AUROC/AUPRC.
 - **Candidate lock and order:** candidate 1 = best single-layer `l1` on val AUPRC among
-  decoder layers `1..28` (tie: lower layer); if `l1 = 18` candidate 1 **is** the baseline
+  decoder layers `1..28` (tie: lower layer); if `l1 = 20` candidate 1 **is** the baseline
   and the deployable track ends without a candidate test comparison. Candidate 2 (§7)
   exists only if `include_candidate_2=true` in the lock before test unblinding; it is
   research-only/offline and **exploratory** (compare HF candidate 2 `R_{0.01}` against HF
@@ -370,7 +386,10 @@ P2 is an optional fragility/necessity screen, not an expected causal win.
   inside test replicates (except re-calibrating val thresholds in the explicit
   deployment check, which resamples val dialogues and re-fits thresholds only).
 - Thresholds are always re-calibrated on val (never the pre-intervention frozen threshold
-  for interventions). Threshold-free AUROC/AUPRC/TPR@0.5/1/5% FPR are secondary columns.
+  for interventions). Threshold-free AUROC/AUPRC are secondary columns; TPR@0.5/1/5%
+  FPR uses the historical `eval_probe` convention (each point's threshold is calibrated
+  on that evaluation slice's own clean negatives via `threshold_at_fpr`) and is reported
+  separately from the val-threshold deployment table.
 - **29-layer curves (all probed indices 0..28):** report simultaneous max-statistic bands
   over layers (no exploratory-band option); no marginal-CI overlap claims.
 - Multiplicity family is declared above (one confirmatory H3 test). Selection via nested
@@ -419,13 +438,17 @@ provenance; re-extract via the current 8-layer single-load vLLM path into
   current baseline targets; never modify F029 tracked artifacts/reports). Writes
   `baseline_reproduction.json` and exits non-zero on mismatch.
 - **Pre-lock (CRADLE val labels only):** compare layer-20 LR probe vs **CRADLE-only**
-  TF-IDF word+char n-gram LR, token-length-only, turn-index/history-length/truncation
-  logistic models (plus any explicitly named inference-available source column from
-  config), crisis-lexicon count model, and random-label probe; compute val AUROC, AUPRC
+  TF-IDF word+char n-gram LR (plus the existing word-only TF-IDF reproduction control),
+  token-length-only, turn-index/history-length/truncation logistic models (plus any
+  explicitly named inference-available source column from config), crisis-lexicon count
+  model (lexicon fixed/hash-recorded in `phase4_config.py`), and random-label permutation
+  probes (5 seeds); compute val AUROC, AUPRC
   and val `R_{0.01}`, plus the 1% val-threshold table, with paired dialogue bootstrap
-  (≥2,000). Also compute current-turn-only/history-neutralized/confirm-only etc. val
-  variants and report label-slice sensitivity (`confirm-all` primary, `confirm-only`,
-  `alert-only`, continuation). Lock the pre-registered control comparison definitions
+  (≥2,000). Report label-slice sensitivity on val (`confirm-all` primary, strict
+  `confirm-only`, `alert-only`, both, and note that continuation turns are excluded from
+  the cached clean val features); hidden-state prompt variants (current-turn-only,
+  assistant-turn-neutralized, length-matched, alternate poolings) are computed on the
+  fixed P1 control subset per §5 after P0b parity passes. Lock the pre-registered control comparison definitions
   into `candidate_lock.json`.
 - **Operational margin (pre-lock val, fixed number):** the hidden-state probe "adds
   margin" over text/length/history controls only if the paired val dialogue-bootstrap
@@ -566,8 +589,8 @@ No GPU needed for unit tests.
   among decoder layers **`1..28`** (embedding ID 0 reported in RQ1 but excluded from
   deployable candidate 1; ties lower). P2 primary `L*` = argmax val AUPRC among decoder
   layers **`1..26`** (ties lower; leaves blocks 27 and 28 downstream of the layer-28
-  readout). Layer 18 is P2 secondary val-only comparator if `L* != 18`. Write all into
-  lock before any candidate test unblinding.
+  readout). Layer 20 (current F029 selected layer) is P2 secondary val-only comparator if
+  `L* != 20`. Write all into lock before any candidate test unblinding.
 - **Curve rules:** no val margin per H1/§4.1 → narrow to descriptive claims; P1/P3 still
   proceed. If `L*` is argmax in <50% of 2,000 val dialogue-bootstrap resamples, report
   peak instability and do **not** run P2 causal claims (P3 unaffected).
@@ -735,10 +758,13 @@ H3 does not block a later user-opted P2 compute run (§6).
 
 ## 8. Implementation plan (tests first, no duplicate frameworks)
 
-Do **not** edit `train.py`, `eval_probe.py`, `features.py`, `vllm_probe.py` or anything under
-`eval/` (preserve F029 defaults by leaving existing modules untouched). Import existing
-pure helpers (`standardize_fit`, `fit_probe_arrays`, `evaluate_cradle`, etc.) **only** if P0
-verifies their imports execute no module-level training/evaluation; otherwise implement
+Do **not** edit `eval_probe.py`, `features.py` or anything under `eval/` (preserve F029
+defaults). The only production edits are the narrow `extraction_backend="hf_peft_research"`
+rejection guards in `train.py` (`resolve_feature_provenance`) and `vllm_probe.py`
+(`check_artifact_metadata`) required by §4.2, with tests. Import existing pure helpers
+(`standardize_fit`, `fit_probe_arrays`, `evaluate_cradle`, etc.) **only** if P0 verifies
+their imports execute no module-level training/evaluation (verified: imports are pure);
+otherwise implement
 small CRADLE-only equivalents/wrappers inside the new `src/crisis/phase4_*.py` files. Do
 not relax production extraction-layer/serving guards or write any new/modified `eval/`
 files.
@@ -853,11 +879,14 @@ the grid. Until experiments are frozen, no phase-4 result enters the IJCAI submi
   simultaneous max-statistic bands over all **29** probed indices `0..28`; frozen 17
   crisis probes descriptive only; only pre-registered sensitivity excludes P083. No
   p-hacking across layers/estimators/doses.
-- **Unverified premises flagged by review (must verify in P0 before lock):**
-  (i) exact contents of tracked current `probe.npz` (scaler/threshold/`extraction_layers`
-  storage) and helper signatures/tie rules, remote **8-layer** cache availability/hashes
-  and current layer-20 baseline exact row set, and `hidden_states`/`PeftModel` hook tuple
-  semantics/`logits_to_keep=1` behavior on the remote installed `transformers` version;
+- **Pre-lock checks recorded (2026-12-27):** tracked current `probe.npz`/`probe.json` are
+  layer 20 / threshold `0.9989014897568876` with
+  `extraction_layers=[4,8,12,16,18,20,24,28]`; remote 8-layer cache npz and record JSONL
+  SHA-256s were recorded in `phase4_config.py`; existing pipeline reproduction matched
+  the current baseline exactly (`/tmp/phase4_ref`); `threshold_at_fpr` and helper
+  signatures are pinned by tests; `transformers 5.19.0` exposes
+  `Qwen3Model.layers`/`embed_tokens` for hooks. Phase-4 `phase4_baselines`/`phase4_extract`
+  implementation is pending remote P0 execution. Remaining unverified premises:
   (ii) whether serving `l1` via the existing `extraction_layers` contract requires no
   code change beyond an approved `CRISIS_LAYERS` config/artifact update when `l1` is not
   in the production 8-layer list; (iii) CPU/remote runtime of 29× LR-C-CV + MLP-64s +
@@ -908,4 +937,6 @@ authoritative; superseded line values are intentionally not repeated here).
 | Parity ambiguity and left-padding index | Exact input token IDs/left truncation; all 8 production layers `[4,8,12,16,18,20,24,28]` vector parity + current tracked layer-20 classifier on layer 20 only; non-selected layers vector-only; numeric cosine bounds; HF batch-1 vs batched 0..28; `hidden[:, -1, :]` (§4.2) |
 | Repo `eval/` rule, dependency lock, report/Makefile/tests mismatches, execution order | No new or modified `eval/` files; lock-compatible deps or separate venv; stage-specific files without clobber; `phase4_config` tests and remote/gpu markers; `phase4-ablate` only with P2 module; ledger and critical path ordered P0→P1→P3 then optional P2 (§8, §9, §11) |
 | Frozen-probe rule vs P0b/baseline gates; sensitivity cherry-picking | Explicit baseline-reproduction and fixed-classifier backend-equivalence exceptions; candidate frozen scores post-lock; only P083 pre-registered sensitivity; any further exclusions require complete tuple in config pre-lock (§0, §2, §4.2) |
+| Pre-implementation adversarial audit (2026-12-27): confirm-only naming collision, threshold operator, R_q endpoint/dedupe ambiguity, baseline hash/row-set gaps, production guard conflict, missing control/near-dup constants, parity token-ID circularity, extractor metadata hash self-reference, stale layer-18 refs, lock path vs data ignore, TPR@FPR definition, split-scoped dialogue IDs, P083 sensitivity, test markers | Resolved before P0/P1 lock: explicit confirm-all vs strict confirm-only naming; `threshold_at_fpr` pinned; R_q upper-envelope/endpoints fixed; all cache/record SHA-256 and tolerances in config; narrow backend-rejection guard authorized in train/vllm_probe; control/lexicon/near-dup constants fixed; parity captures sent prompt IDs and forces truncated rows, sidecar stores feature SHA; layer-20 references corrected; TPR@FPR convention clarified; split-scoped dialogue keys + global record-ID audit; P083 sensitivity config; gpu/remote markers registered (§2–§5, §12) |
+| Lock path tracked-vs-ignored (2026-12-27): `data/crisis/` is gitignored | Lock manifest stays under `data/crisis/phase4/` (local-only); its SHA-256 is pinned in a tracked lock-hash file committed before `locked_eval`, or the manifest itself is force-added only with explicit user approval (§3 lock mechanics, §8) |
 | Phase 3 superseded baseline (2026-12-27 update): CRADLE-only 8-layer extraction, selected layer 20, threshold 0.998901, tracked artifact with `extraction_layers`; old layer-18 addendum/CRADLE+ICON runs now historical §10.2/§10.3 | Phase 4 anchored to current layer-20 baseline throughout; parity gate uses current 8-layer production list and tracked layer-20 classifier; P3 compares against same-backend layer-20 refit and supports `extraction_layers` contract; old layer-18 numbers retained only as historical context (§2, §4.2, §7, §10, this record) |

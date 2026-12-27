@@ -1,4 +1,4 @@
-.PHONY: init setup test style check ci ingest serve model-server model-server-24g eval-rag frontend judge judge-v2 report-v2 evals-v2 compare-v2 judge-eval fetch-rag-contexts probe-data crisis-data crisis-extract crisis-train crisis-eval model-server-crisis clean
+.PHONY: init setup test style check ci ingest serve model-server model-server-24g eval-rag frontend judge judge-v2 report-v2 evals-v2 compare-v2 judge-eval fetch-rag-contexts probe-data crisis-data crisis-extract crisis-train crisis-eval model-server-crisis phase4-bakeoff phase4-extract phase4-parity clean
 
 init: ## check system prereqs (Ubuntu only) and install what's missing: python3.11+, uv
 	grep -qi ubuntu /etc/os-release || (echo "make init supports Ubuntu only" && exit 1)
@@ -15,8 +15,8 @@ init: ## check system prereqs (Ubuntu only) and install what's missing: python3.
 setup: ## install all deps (model weights stream from HF at serve time)
 	uv sync --group dev
 
-test: ## run all tests
-	uv run pytest
+test: ## run all tests (CPU-only; excludes gpu/remote)
+	uv run pytest -m "not gpu and not remote"
 
 style: ## format + lint
 	uv run black src/ backend/ tests/
@@ -140,6 +140,25 @@ model-server-crisis: ## F029: single-load DPO model server on :8000 with online 
 	mkdir -p $(CRISIS_HIDDEN_DIR)
 	uv run --no-sync python -c "from huggingface_hub import snapshot_download; snapshot_download('arnabwithab/ai-therapist-qwen3-1.7b-dpo-lora', revision='$(CRISIS_ADAPTER_REV)', local_dir='$(CRISIS_ADAPTER_DIR)')"
 	VLLM_USE_FLASHINFER_SAMPLER=0 uv run --no-sync vllm serve Qwen/Qwen3-1.7B --revision $(CRISIS_MODEL_REV) --tokenizer-revision $(CRISIS_MODEL_REV) --host 127.0.0.1 --port 8000 --max-model-len 8192 --gpu-memory-utilization 0.85 --enable-lora --lora-modules ai-therapist-qwen3-1.7b-dpo=$(CRISIS_ADAPTER_DIR) --served-model-name ai-therapist-qwen3-1.7b-dpo --reasoning-parser qwen3 --speculative-config '{"method":"extract_hidden_states","num_speculative_tokens":1,"draft_model_config":{"hf_config":{"eagle_aux_hidden_state_layer_ids":[$(CRISIS_LAYERS)]}}}' --kv-transfer-config '{"kv_connector":"ExampleHiddenStatesConnector","kv_role":"kv_producer","kv_connector_extra_config":{"shared_storage_path":"$(CRISIS_HIDDEN_DIR)","allow_custom_save_path":true}}'
+
+
+PHASE4_DATA_DIR ?= data/crisis/phase4
+PHASE4_FEATURES_DIR ?= $(PHASE4_DATA_DIR)/features
+PHASE4_PARITY_DIR ?= $(PHASE4_DATA_DIR)/parity
+PHASE4_PARITY_STAGE ?= all
+PHASE4_RECORDS_DIR ?= data/crisis/processed
+PHASE4_DATASETS ?= cradle_train,cradle_val,cradle_test,probes
+PHASE4_LIMIT ?= 0
+PHASE4_RESUME ?= 1
+
+phase4-bakeoff: ## Phase 4 P0a: reproduce layer-20 baseline (hard gate) + pre-lock val bake-off
+	uv run --group crisis --group phase4 python -m src.crisis.phase4_baselines --mode all --records-dir $(PHASE4_RECORDS_DIR) --out-dir $(PHASE4_DATA_DIR)
+
+phase4-extract: ## Phase 4 P0b/P1: offline HF/PEFT research extraction (all layers 0..28)
+	uv run --group crisis --group phase4 python -m src.crisis.phase4_extract --mode extract --datasets $(PHASE4_DATASETS) --records-dir $(PHASE4_RECORDS_DIR) --out-dir $(PHASE4_FEATURES_DIR) --limit $(PHASE4_LIMIT) $(if $(filter 0,$(PHASE4_RESUME)),--no-resume)
+
+phase4-parity: ## Phase 4 P0b: HF/PEFT vs vLLM parity gate (PARITY_STAGE=vllm then compare)
+	uv run --group crisis --group phase4 python -m src.crisis.phase4_extract --mode parity --stage $(PHASE4_PARITY_STAGE) --records-dir $(PHASE4_RECORDS_DIR) --out-dir $(PHASE4_PARITY_DIR) --probe-artifact eval/crisis_probe/probe.npz
 
 clean: ## remove build artifacts, caches, chroma index
 	rm -rf __pycache__ .pytest_cache .ruff_cache chroma/
