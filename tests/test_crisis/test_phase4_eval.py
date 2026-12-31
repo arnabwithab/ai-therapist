@@ -198,16 +198,24 @@ def test_evaluate_test_bakeoff_runs_on_tiny_records():
         Tok(),
         unlock=_LOCKED,
         candidate_scores_aligned=candidate_scores,
+        vllm_datasets=datasets,
         reps=5,
     )
     assert result["stage"] == "post_lock_test_bakeoff"
     assert result["n_test_clean"] == 6
     assert set(result["models"]) == set(cfg.CONTROL_MODEL_NAMES)
     assert result["models"]["tfidf_word_char"]["test_metrics"]["auroc"] is not None
+    assert (
+        "continuation_fpr_at_threshold" not in result["models"]["tfidf_word_char"]["test_metrics"]
+    )
     margin = result["candidate_1_margin"]
     assert margin is not None
     assert "paired_bootstrap" in margin
     assert margin["hidden_state_margin_pass"] in (True, False)
+    random_probes = result["random_label_probes"]
+    assert random_probes["status"] == "ran"
+    assert [entry["seed"] for entry in random_probes["entries"]] == list(cfg.PERMUTATION_SEEDS)
+    assert all(entry["test_metrics"]["auprc"] is not None for entry in random_probes["entries"])
 
 
 _LOCKED = cfg._issue_locked_eval_context(
@@ -571,6 +579,7 @@ def test_evaluate_candidate2_hf_exploratory_with_vllm_comparison(tmp_path):
     )
     assert result["status"] == "exploratory_cannot_ship"
     assert result["candidate_2_layers"] == layers
+    assert result["hf_candidate_1_C_matched"]["chosen_C"] == result["chosen_C"]
     assert result["exploratory_delta_R_q_vs_vllm_candidate_1"] is not None
     assert result["harm_bounds_descriptive_vs_hf_candidate_1"]["pass"] in (True, False)
 
