@@ -615,6 +615,33 @@ def validate_candidate_lock(lock):
         raise ValueError("planning_mde.method must be a non-empty string")
     if planning_mde.get("method") == "missing_in_curve":
         raise ValueError("planning_mde must be computed from val selection, not missing")
+    multiplier = planning_mde.get("multiplier")
+    if not _is_number(multiplier) or not math.isclose(
+        float(multiplier), float(MDE_MULTIPLIER), rel_tol=1e-9, abs_tol=1e-12
+    ):
+        raise ValueError("planning_mde.multiplier must equal the pre-registered MDE multiplier")
+    replicates = planning_mde.get("replicates")
+    if not _is_int(replicates) or replicates < BOOTSTRAP_REPS:
+        raise ValueError("planning_mde.replicates must be >= 2000")
+    reps_used = planning_mde.get("reps_used")
+    candidate_layer_for_mde = planning_mde.get("candidate_layer")
+    if candidate_layer_for_mde != layer:
+        raise ValueError("planning_mde.candidate_layer must equal candidate_1.layer")
+    if planning_mde.get("baseline_layer") != BASELINE_LAYER:
+        raise ValueError("planning_mde.baseline_layer must equal layer 20")
+    if planning_mde.get("backend") != EXTRACTION_BACKEND_RESEARCH:
+        raise ValueError("planning_mde.backend must be hf_peft_research")
+    if not _is_int(reps_used) or reps_used < 0:
+        raise ValueError("planning_mde.reps_used must be a non-negative integer")
+    if layer != BASELINE_LAYER and reps_used < 2:
+        raise ValueError("planning_mde.reps_used must be >= 2 for a non-baseline candidate")
+    if not math.isclose(
+        float(planning_mde["value"]),
+        float(multiplier) * float(planning_mde["se_val"]),
+        rel_tol=1e-9,
+        abs_tol=1e-12,
+    ):
+        raise ValueError("planning_mde.value must equal multiplier * se_val")
 
     h2 = lock["h2_manifest"]
     if not isinstance(h2, dict):

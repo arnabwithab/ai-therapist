@@ -63,8 +63,14 @@ def _lock_payload(config_path, code_commit, feature_hashes):
         },
         "planning_mde": {
             "value": 0.05,
-            "se_val": 0.0178,
+            "se_val": 0.05 / cfg.MDE_MULTIPLIER,
+            "multiplier": cfg.MDE_MULTIPLIER,
+            "replicates": cfg.BOOTSTRAP_REPS,
+            "reps_used": cfg.BOOTSTRAP_REPS,
             "method": "2.80 * paired_val_bootstrap_SE",
+            "candidate_layer": 20,
+            "baseline_layer": 20,
+            "backend": cfg.EXTRACTION_BACKEND_RESEARCH,
         },
     }
 
@@ -373,8 +379,30 @@ def test_deterministic_random_layers_and_lock_manifest_checks(tmp_path):
     with pytest.raises(ValueError, match="control_subset manifest hash"):
         cfg.validate_candidate_lock(lock)
     lock = json.loads(lock_path.read_text())
-    lock["planning_mde"] = {"value": 0.0, "se_val": 0.0, "method": "missing_in_curve"}
+    lock["planning_mde"] = {
+        "value": 0.0,
+        "se_val": 0.0,
+        "multiplier": cfg.MDE_MULTIPLIER,
+        "replicates": cfg.BOOTSTRAP_REPS,
+        "reps_used": 0,
+        "method": "missing_in_curve",
+        "candidate_layer": 20,
+        "baseline_layer": 20,
+        "backend": cfg.EXTRACTION_BACKEND_RESEARCH,
+    }
     with pytest.raises(ValueError, match="missing_in_curve|computed"):
+        cfg.validate_candidate_lock(lock)
+    lock = json.loads(lock_path.read_text())
+    lock["planning_mde"]["multiplier"] = 2.0
+    with pytest.raises(ValueError, match="multiplier"):
+        cfg.validate_candidate_lock(lock)
+    lock = json.loads(lock_path.read_text())
+    lock["planning_mde"]["value"] = 0.2
+    with pytest.raises(ValueError, match="value must equal multiplier"):
+        cfg.validate_candidate_lock(lock)
+    lock = json.loads(lock_path.read_text())
+    lock["planning_mde"]["candidate_layer"] = 12
+    with pytest.raises(ValueError, match="candidate_layer"):
         cfg.validate_candidate_lock(lock)
 
 

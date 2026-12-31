@@ -251,7 +251,7 @@ def test_write_candidate_lock_rejects_bad_selection_or_missing_mde(tmp_path, mon
         "layers": layers,
         "candidate_1": {"layer": 12},
         "p2_L_star": {"layer": 20},
-        "planning_mde": {"value": 0.04, "se_val": 0.014, "method": "test"},
+        "planning_mde": _mde_payload(0.04, candidate_layer=12),
         "bootstrap": {},
     }
     repo, data_dir = _make_lock_repo(tmp_path / "a", base_curve)
@@ -261,13 +261,22 @@ def test_write_candidate_lock_rejects_bad_selection_or_missing_mde(tmp_path, mon
         sw.write_candidate_lock(data_dir=data_dir, repo_root=repo)
     bad_layers = [{"layer": layer, "val_auprc": 0.50} for layer in cfg.ALL_LAYER_IDS]
     bad_layers[0]["val_auprc"] = None
-    bad_curve = {**base_curve, "candidate_1": {"layer": 20}, "layers": bad_layers}
+    bad_curve = {
+        **base_curve,
+        "candidate_1": {"layer": 20},
+        "planning_mde": _mde_payload(0.0, candidate_layer=20),
+        "layers": bad_layers,
+    }
     repo2, data_dir2 = _make_lock_repo(tmp_path / "b", bad_curve)
     manifest2 = data_dir2 / cfg.CONTROL_SUBSET_MANIFEST_FILENAME
     monkeypatch.setattr(cfg, "CONTROL_SUBSET_MANIFEST_SHA256", cfg.sha256_file(manifest2))
     with pytest.raises(ValueError, match="invalid val_auprc"):
         sw.write_candidate_lock(data_dir=data_dir2, repo_root=repo2)
-    no_mde_curve = {**base_curve, "candidate_1": {"layer": 20}}
+    no_mde_curve = {
+        **base_curve,
+        "candidate_1": {"layer": 20},
+        "planning_mde": _mde_payload(0.0, candidate_layer=20),
+    }
     no_mde_curve.pop("planning_mde")
     repo3, data_dir3 = _make_lock_repo(tmp_path / "c", no_mde_curve)
     manifest3 = data_dir3 / cfg.CONTROL_SUBSET_MANIFEST_FILENAME
@@ -302,6 +311,20 @@ def test_brier_reliability_and_feature_stats():
     stats = sw.feature_stats(np.asarray([[3.0, 4.0], [0.0, 0.0]]))
     assert stats["mean_norm"] == pytest.approx(2.5)
     assert stats["max_norm"] == pytest.approx(5.0)
+
+
+def _mde_payload(value, *, candidate_layer=20, method="test"):
+    return {
+        "value": value,
+        "se_val": value / cfg.MDE_MULTIPLIER,
+        "multiplier": cfg.MDE_MULTIPLIER,
+        "replicates": cfg.BOOTSTRAP_REPS,
+        "reps_used": 0 if candidate_layer == cfg.BASELINE_LAYER else cfg.BOOTSTRAP_REPS,
+        "method": method,
+        "candidate_layer": candidate_layer,
+        "baseline_layer": cfg.BASELINE_LAYER,
+        "backend": cfg.EXTRACTION_BACKEND_RESEARCH,
+    }
 
 
 def _make_lock_repo(tmp_path, curve_payload):
@@ -356,6 +379,7 @@ def test_compute_planning_mde_zero_and_paired_formula():
     zero = sw.compute_planning_mde(records, base, base, candidate_layer=20, reps=20)
     assert zero["value"] == 0.0
     assert zero["se_val"] == 0.0
+    assert zero["multiplier"] == pytest.approx(cfg.MDE_MULTIPLIER)
     cand = np.asarray([0.85, 0.15] * 6)
     res = sw.compute_planning_mde(records, cand, base, candidate_layer=12, reps=40)
     assert res["reps_used"] > 0
@@ -374,7 +398,7 @@ def test_write_candidate_lock_builds_valid_lock_and_candidate_two(tmp_path, monk
         "layers": layers,
         "candidate_1": {"layer": 28},
         "p2_L_star": {"layer": 12},
-        "planning_mde": {"value": 0.04, "se_val": 0.014, "method": "test"},
+        "planning_mde": _mde_payload(0.04, candidate_layer=28),
         "bootstrap": {
             "peak_stability": {
                 "p2_L_star_domain_1_26": {
@@ -411,7 +435,7 @@ def test_write_candidate_lock_rejects_dirty_src_crisis(tmp_path, monkeypatch):
         "layers": layers,
         "candidate_1": {"layer": 20},
         "p2_L_star": {"layer": 20},
-        "planning_mde": {"value": 0.0, "se_val": 0.0, "method": "zero"},
+        "planning_mde": _mde_payload(0.0, candidate_layer=20, method="zero"),
         "bootstrap": {},
     }
     repo, data_dir = _make_lock_repo(tmp_path, curve)

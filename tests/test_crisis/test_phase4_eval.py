@@ -77,11 +77,16 @@ def test_deployment_bootstrap_and_harm_bounds_and_h3_verdict():
     assert deployment["recall_delta"]["n"] > 0
     assert deployment["fpr_delta"]["ci95"][0] <= deployment["fpr_delta"]["ci95"][1]
 
-    harm = ev.harm_bounds(test_rows, test_cand, test_base, 0.5, 0.5)
+    harm = ev.harm_bounds(test_rows, test_cand, test_base, 0.5, 0.5, bootstrap_reps=20, seed=42)
     assert harm["turn_level_clean_negative_fpr"]["candidate"] == 0.0
     assert harm["no_label_dialogue_fpr"]["candidate"] == 0.0
     assert harm["no_label_dialogue_fpr"]["n_no_label_dialogues"] == 8
     assert harm["pass"] is True
+    assert harm["bootstrap"]["reps"] == 20
+    ci = harm["bootstrap"]["turn_level_clean_negative_fpr_ci95"]["candidate"]
+    assert len(ci) == 2 and ci[0] <= ci[1]
+    with pytest.raises(ValueError, match="scores length"):
+        ev.harm_bounds(test_rows, test_cand[:-1], test_base, 0.5, 0.5)
 
     bad = ev.harm_bounds(
         test_rows,

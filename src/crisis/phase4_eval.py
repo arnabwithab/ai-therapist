@@ -212,12 +212,23 @@ def deployment_check_bootstrap(
 
 
 def harm_bounds(
-    test_rows, candidate_scores, baseline_scores, candidate_threshold, baseline_threshold
+    test_rows,
+    candidate_scores,
+    baseline_scores,
+    candidate_threshold,
+    baseline_threshold,
+    *,
+    bootstrap_reps=0,
+    seed=cfg.BOOTSTRAP_SEED,
 ):
     """Point-estimate H3 harm bounds at each model's own val threshold."""
     rows = list(test_rows)
     cand = np.asarray(candidate_scores, dtype=np.float64).reshape(-1)
     base = np.asarray(baseline_scores, dtype=np.float64).reshape(-1)
+    if cand.shape[0] != len(rows) or base.shape[0] != len(rows):
+        raise ValueError("scores length must match test_rows")
+    if not np.all(np.isfinite(cand)) or not np.all(np.isfinite(base)):
+        raise ValueError("harm-bound scores contain non-finite values")
     slices = bl.label_slices(rows)
     clean_neg = slices["clean_negative"]
     cand_flag = cand >= float(candidate_threshold)
@@ -235,7 +246,7 @@ def harm_bounds(
             int(rows[i].get("label", 0)) == 1 or bool(rows[i].get("labels_raw")) for i in indices
         )
         if not has_any_label:
-            no_label_dialogues.append(indices)
+            no_label_dialogues.append(np.asarray(indices, dtype=np.int64))
     n_no_label = len(no_label_dialogues)
     cand_nl = (
         sum(1 for inds in no_label_dialogues if bool(cand_flag[inds].any())) / n_no_label
@@ -250,7 +261,7 @@ def harm_bounds(
     nl_delta = float(cand_nl - base_nl) if cand_nl is not None and base_nl is not None else None
     turn_bound_pass = cand_turn_fpr is not None and cand_turn_fpr <= cfg.HARM_BOUND_TURN_FPR
     dialogue_bound_pass = nl_delta is not None and nl_delta <= cfg.HARM_BOUND_DIALOGUE_FPR_DELTA
-    return {
+    result = {
         "candidate_threshold": float(candidate_threshold),
         "baseline_threshold": float(baseline_threshold),
         "turn_level_clean_negative_fpr": {
@@ -270,6 +281,72 @@ def harm_bounds(
         },
         "pass": bool(turn_bound_pass and dialogue_bound_pass),
     }
+    if bootstrap_reps and int(bootstrap_reps) > 0:
+        rng = np.random.default_rng(int(seed))
+        group_list = [np.asarray(indices, dtype=np.int64) for indices in groups.values()]
+        neg_counts = np.asarray([clean_neg[ix].sum() for ix in group_list], dtype=np.float64)
+        cand_counts = np.asarray(
+            [(cand_flag[ix] & clean_neg[ix]).sum() for ix in group_list], dtype=np.float64
+        )
+        base_counts = np.asarray(
+            [(base_flag[ix] & clean_neg[ix]).sum() for ix in group_list], dtype=np.float64
+        )
+        turn_samples = {"candidate": [], "baseline": [], "delta": []}
+        nl_cand_flags = (
+            np.asarray(
+                [1.0 if bool(cand_flag[inds].any()) else 0.0 for inds in no_label_dialogues],
+                dtype=np.float64,
+            )
+            if n_no_label
+            else np.zeros(0, dtype=np.float64)
+        )
+        nl_base_flags = (
+            np.asarray(
+                [1.0 if bool(base_flag[inds].any()) else 0.0 for inds in no_label_dialogues],
+                dtype=np.float64,
+            )
+            if n_no_label
+            else np.zeros(0, dtype=np.float64)
+        )
+        nl_samples = {"candidate": [], "baseline": [], "delta": []}
+        for _ in range(int(bootstrap_reps)):
+            chosen_groups = rng.integers(0, len(group_list), size=len(group_list))
+            total_neg = neg_counts[chosen_groups].sum()
+            if total_neg > 0:
+                cand_rate = cand_counts[chosen_groups].sum() / total_neg
+                base_rate = base_counts[chosen_groups].sum() / total_neg
+                turn_samples["candidate"].append(float(cand_rate))
+                turn_samples["baseline"].append(float(base_rate))
+                turn_samples["delta"].append(float(cand_rate - base_rate))
+            if n_no_label:
+                chosen_nl = rng.integers(0, n_no_label, size=n_no_label)
+                cand_rate = float(nl_cand_flags[chosen_nl].mean())
+                base_rate = float(nl_base_flags[chosen_nl].mean())
+                nl_samples["candidate"].append(cand_rate)
+                nl_samples["baseline"].append(base_rate)
+                nl_samples["delta"].append(cand_rate - base_rate)
+
+        def _ci_block(samples):
+            out = {}
+            for key, values in samples.items():
+                if values:
+                    arr = np.asarray(values, dtype=np.float64)
+                    out[key] = [
+                        float(np.quantile(arr, 0.025)),
+                        float(np.quantile(arr, 0.975)),
+                    ]
+                else:
+                    out[key] = [None, None]
+            return out
+
+        result["bootstrap"] = {
+            "seed": int(seed),
+            "reps": int(bootstrap_reps),
+            "turn_level_clean_negative_fpr_ci95": _ci_block(turn_samples),
+            "no_label_dialogue_fpr_ci95": _ci_block(nl_samples),
+            "method": "paired whole-dialogue percentile bootstrap; point estimates gate",
+        }
+    return result
 
 
 def h3_verdict(primary_bootstrap, harm, *, candidate_equals_baseline=False):
@@ -441,6 +518,9 @@ def _load_or_extract_vllm_locked(args, lock, data_dir, records_dir):
             name,
             expected_backend=cfg.EXTRACTION_BACKEND_VLLM,
             expected_layers=layers,
+            expected_record_sha=_lock_expected_hash_for_path(
+                lock, f"data/crisis/processed/{name}.jsonl"
+            ),
             require_sidecar=True,
             require_model_provenance=True,
             expected_coverage="clean" if name in (cfg.TRAIN_SPLIT, cfg.VAL_SPLIT) else "all",
@@ -1304,6 +1384,8 @@ def run_locked_eval(args):
             baseline_test_aligned,
             candidate["threshold"],
             baseline["threshold"],
+            bootstrap_reps=args.bootstrap_reps,
+            seed=cfg.BOOTSTRAP_SEED,
         )
         if not candidate_equals_baseline:
             h3_primary = paired_rq_delta_bootstrap(

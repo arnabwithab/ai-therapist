@@ -1648,6 +1648,7 @@ def compute_planning_mde(
         return {
             "value": 0.0,
             "se_val": 0.0,
+            "multiplier": float(cfg.MDE_MULTIPLIER),
             "method": (
                 "zero_by_construction: candidate layer equals baseline layer "
                 "on val R_q; no deployable candidate test comparison"
