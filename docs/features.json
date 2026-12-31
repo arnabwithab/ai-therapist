@@ -3,11 +3,11 @@
   "last_updated": "2026-12-31",
   "summary": {
     "total": 27,
-    "completed": 26,
-    "in_progress": 1,
+    "completed": 27,
+    "in_progress": 0,
     "planned": 0,
     "deferred": 0,
-    "tests_passing": 544,
+    "tests_passing": 583,
     "tests_failing": 0,
     "tests_missing": 0
   },
@@ -1137,19 +1137,22 @@
       "id": "F030",
       "name": "Phase 4 — layer-wise crisis probing and probe-direction interventions (F029 extension)",
       "description": "Research plan extending F029: offline HF/PEFT all-layer hidden-state extraction (29 indices 0..28), CRADLE-only layer-wise probe curve with nuisance/lexical/history/permutation/alternate-pooling controls, and a gated gate-track revisit of single-layer candidate selection (plus optional/deferred probe-direction ablation diagnostic). No production change unless a pre-registered candidate beats the current CRADLE-only multi-layer layer-20 baseline on CRADLE test with harm bounds; no retraining; no vLLM production layer-list expansion.",
-      "status": "in_progress",
+      "status": "completed",
       "priority": "medium",
       "module": "src/crisis",
       "design_doc": "docs/phase4-plan.md",
       "tests": {
-        "status": "in_progress",
+        "status": "passing",
         "files": [
           "tests/test_crisis/test_phase4_config.py",
           "tests/test_crisis/test_phase4_baselines.py",
           "tests/test_crisis/test_phase4_extract.py",
+          "tests/test_crisis/test_phase4_sweep.py",
+          "tests/test_crisis/test_phase4_eval.py",
+          "tests/test_crisis/test_phase4_eval_runner.py",
           "tests/test_crisis/phase4_golden_metrics.json"
         ],
-        "notes": "P0 CPU tests green (544 passed overall, 1 skipped). Remote P0a baseline passes (77 checks), bakeoff val_margin=True, near-dup audit done; P0b parity pass=true after documented 2026-12-31 amendment (archived failed 0.01 report, revised ≤0.03)."
+        "notes": "583 passed, 1 skipped full suite; phase-4 config/lock/unlock, baselines, HF/PEFT extractor, sweep/variants, locked eval/H3/harm/bakeoff/near-dup/candidate-2, and lock-preserving runner tests passing."
       },
       "subtasks": [
         {
@@ -1161,20 +1164,23 @@
         {
           "id": "F030-2",
           "name": "P1 — all-layer pre-extraction, val per-layer probes/controls/curve, lock candidate 1 layer/parameters and H2 manifest",
-          "status": "planned"
+          "status": "completed",
+          "notes": "Done 2026-12-31 on remote: 29-layer HF/PEFT features (1,517 control-subset variant rows, 0 dropped), full val curve l1=20/L*=20, peak stability <50%, planning MDE 0.0, candidate lock d71678… committed."
         },
         {
           "id": "F030-3",
           "name": "P3 — locked_eval single-layer candidate 1 vLLM re-extract/refit/test once vs layer-20 baseline (+ optional research fusion), go/no-go report",
-          "status": "planned"
+          "status": "completed",
+          "notes": "Done 2026-12-31: locked_eval lock verified; candidate 1=layer 20=baseline, H3 not run, test metrics/harm bounds exact baseline; test bakeoff margin fails; near-dup/variant test metrics and exploratory candidate 2 (cannot ship, C-matched ΔR_q negative) written; F029 unchanged."
         },
         {
           "id": "F030-4",
           "name": "P2 (optional/deferred) — locked causal direction screen (Stage A val-only; Stage B locked_eval if passed) with refit/random/dose/KL controls",
-          "status": "deferred"
+          "status": "deferred",
+          "notes": "Not run: pre-registered §5 peak-stability gate failed (L*=20 argmax 28.2% <50%, p2_eligible=false); H2 manifest remains locked; no P2 modules or test arms scored."
         }
       ],
-      "notes": "Plan created 2026-12-27; P0a/P0b complete 2026-12-31 on remote (baseline_reproduction.json pass; bakeoff val_margin=true with near-dup audit; parity.json pass after documented gate amendment 0.01→0.03 with archived failed report and same-backend drift diagnostics). P1 next: all-layer HF/PEFT extraction, control subset/text variants, val layer curve, lock manifest. Critical path P0a→P0b→P1→P3; P2 optional/deferred until explicit opt-in. Outputs local under data/crisis/phase4/; no new/modified eval/ files; production single-load serving/frozen model untouched; paper omitted gate.",
+      "notes": "Plan created 2026-12-27; P0a/P0b/P1/P3 complete 2026-12-31 on remote (baseline pass, parity pass after 0.01→0.03 amendment, P1 curve l1=20/L*=20 with peak stability 23.95%/28.20%, lock hash d7167838…, locked_eval passed with candidate1=baseline and harm bounds pass; test bake-off hidden-state margin false; F029 unchanged). P2 not run due pre-registered stability gate. Outputs local under data/crisis/phase4/; no eval/ edits; production serving/model untouched.",
       "added": "2026-12-27"
     }
   ]

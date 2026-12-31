@@ -1,6 +1,8 @@
 # Phase 4 — Layer-wise crisis probing and probe-direction interventions (F029 extension)
 
-> Status: P0a/P0b complete on remote (2026-12-31); P1 ready to start. Builds on F029
+> Status: P0a/P0b/P1/P3 complete on remote (2026-12-31); P2 not run per the
+> pre-registered peak-stability gate (`L*=20`; 28.2% bootstrap argmax <50%). Candidate 1
+> equals the layer-20 baseline; F029 remains unchanged. Builds on F029
 > (`docs/phase3-plan.md`, CRADLE-only multi-layer update 2026-12-27; ICON dropped).
 > Companion code:
 > `src/crisis/`, `eval/crisis_probe/`; tests under `tests/test_crisis/`.
@@ -665,6 +667,24 @@ No GPU needed for unit tests.
   proceed. If `L*` is argmax in <50% of 2,000 val dialogue-bootstrap resamples, report
   peak instability and do **not** run P2 causal claims (P3 unaffected).
 
+**P1 results (2026-12-31, val only, pre-lock):** All 1,517 control-subset rows (407
+dialogues; train 1,167 / val 148 / test 202) had valid spans for every variant (0
+dropped). Full 29-layer curve (`curve.json`, 1,584 s): layer 0 AUROC/AUPRC `0.5000/0.3618`;
+layer 1 `0.9269/0.8716`; plateau from layer 13 onward; peak layer 20 val AUPRC `0.9517`
+(AUROC `0.9702`, `R_q=0.7792`). Best nuisance `tfidf_word_char` val AUPRC `0.9272`
+(`R_q=0.5744`); layer 20 paired 2,000-rep ΔAUPRC `+0.0245` 95% CI `[0.0031, 0.0460]`,
+Δ`R_q` `+0.2048` CI `[0.0100, 0.3322]` (margin pass); layers 13, 16–22, 28 also pass
+individual margin bar; simultaneous max-stat q95 half-widths AUPRC `0.0556`, AUROC
+`0.0221`, `R_q=0.2809`. Permutation-label AUPRC max `0.4088`; MLP-64 3-seed layer-20
+val AUPRC mean `0.9585` (layer 28 `0.9629`, layer 18 `0.9628`); nested 3-fold CV selected
+`C=0.1` at all 29 layers (layer-20 OOF AUPRC `0.9652` vs `C=1` `0.9578`, `C=10`
+`0.9547`). Peak argmax frequency: `l1` domain 23.95%, `L*` domain 28.20% (both <50%).
+Variant subset val best layers: canonical last-prompt-token layer 15 `0.9583`;
+length-matched layer 20 `0.9411`; assistant-neutralized layer 18 `0.9490`;
+last-user-content pooling layer 25 `0.9443`; mean-current-user-turn layer 15 `0.9408`;
+current-turn-only layer 28 `0.8926` (context/text sensitivity). Locked selection:
+`l1=20`, `L*=20`, planning MDE `0.0` by construction; candidate 1 equals baseline.
+
 ## 6. P2 — narrow causal direction test (interpretability only; optional/deferred)
 
 **Status and opt-in rule:** P2 is optional and off the critical path (P0a → P0b → P1 → P3
@@ -675,6 +695,14 @@ completed and been reported (a negative H3 gate result does **not** block P2), a
 user explicitly opts in after reviewing those results. Opt-in uses no H2 test outcomes
 (none exist before opt-in); once opted in, all locked H2 test arms run and are reported.
 Prior is low (one direction in 2,048; iterative-nullspace remedy excluded).
+
+**Decision (2026-12-31, autonomous opt-in review): P2 compute was not run.** The
+pre-registered §5 peak-stability gate failed: `L*=20` was the bootstrap argmax in only
+28.2% of 2,000 val dialogue resamples (<50%; `p2_eligible=false` locked in
+`candidate_lock.json`). Per the rule above, report peak instability and do not run P2
+causal claims; P3 proceeded unaffected. No `phase4_directions.py`/`phase4_ablate.py`
+modules or H2 test arms were written or scored; the complete H2 manifest remains pinned
+in `candidate_lock.json` for any future separately approved work.
 
 **Layers and directions.** Single-layer interventions only (no joint multi-layer arm).
 `L*` = val AUPRC peak among decoder layers `1..26` (ties lower; `1..26` pre-registered to
@@ -826,6 +854,36 @@ H3 endpoints, power/planning MDE and harm bounds are in §3. If candidate 1 fail
 baseline layer 20), keep F029 layer-20 artifact unchanged and write the report; a failed
 H3 does not block a later user-opted P2 compute run (§6).
 
+**P3 results (2026-12-31, `locked_eval`, lock hash
+`d71678381ce9d990409abf52215a3876b15e887bf3412bacad03580f365f9d09`):** Candidate 1 is
+layer 20 (production 8-layer extraction layers), identical to the locked baseline;
+H3 is `not_run_candidate_equals_layer20_baseline` (`pass=false`, no candidate comparison
+or deployment check; planning MDE `0.0` by construction). Candidate/baseline test metrics
+are identical: AUROC `0.9323`, AUPRC `0.8845`, `R_q=0.4238`, confirm-all recall `42.38%`
+(203/479), clean-negative FPR `1.04%` (13/1250), continuation FPR `11.79%` (303/2569),
+Brier `0.1203`, ECE `0.1005`; frozen probes crisis `2/17` (direct `2/9`, indirect `0/8`),
+neutral `0/8`, cultural `0/75`. Harm bounds pass: turn-level FPR `0.0104 ≤ 0.02`;
+no-label dialogue FPR `0.08125`, delta `0.0 ≤ 0.02` (2,000-rep bootstrap CIs reported).
+Post-lock descriptive test curve written (layer 21 test AUPRC `0.8889`, layer 28
+`0.8908`, layer 20 `0.8847`; descriptive only). Post-lock test bake-off fails the hidden
+state margin: candidate minus best val nuisance `tfidf_word_char` test ΔAUPRC `-0.0010`
+CI `[-0.0338, 0.0339]`, Δ`R_q` `+0.0073` CI `[-0.1626, 0.1300]`; random-label probe
+test AUPRC `0.343–0.377`. Near-duplicate test sensitivity (excluding 1,227/11,757
+overlap rows): AUROC/AUPRC `0.9301/0.8792`, `R_q=0.3967`, clean FPR `1.20%`. Variant
+subset test metrics on 1,517 rows (202 test) are in `variants_test_comparison.json`;
+best-test sources include canonical mean-current-user-turn layer 18 AUPRC `0.8654`,
+canonical last-prompt-token layer 16 `0.8729`, length-matched layer 19 `0.8563`,
+assistant-neutralized layer 18 `0.8414`, last-user-content layer 27 `0.7301`,
+current-turn-only layer 22 `0.8376`. Locked exploratory candidate 2 (`[17,20,21]`, chosen
+`C=0.1`) test AUROC/AUPRC `0.9464/0.9053`, `R_q=0.4718`; exploratory Δ`R_q` vs HF
+candidate-1 fixed `C=1` `+0.0647` CI `[-0.0193, 0.1603]`, vs HF candidate-1 C-matched
+`C=0.1` `-0.0261` CI `[-0.1047, 0.0645]`, vs vLLM candidate 1 `+0.0480` CI
+`[-0.0395, 0.1613]`; cannot ship and never counts toward H3. Two earlier operational
+attempts failed in report formatting only (`deployment_check=None`; runner recursion),
+both logged in `test_attempts.jsonl`; the successful attempt used the same committed lock
+and frozen `src/crisis` code with report normalization in `src/phase4_eval_runner.py`.
+F029 remains unchanged; no production promotion.
+
 ## 8. Implementation plan (tests first, no duplicate frameworks)
 
 Do **not** edit `eval_probe.py`, `features.py` or anything under `eval/` (preserve F029
@@ -962,6 +1020,27 @@ the grid. Until experiments are frozen, no phase-4 result enters the IJCAI submi
   `0.998342`, probe decisions `100/100`, val `245/250`; same-HF batch1-vs-batched
   classifier MAE `0.020900` confirms bf16 batching drift. No P1 extraction, fitting, or
   test-label scoring occurred before the amendment.
+- **P1 curve and lock (2026-12-31, val only):** 29-layer HF/PEFT features and fixed
+  control-subset variant/pooling features extracted (0 dropped); val curve completed in
+  1,584 s (`l1=20`, `L*=20`, peak stability 23.95%/28.20%, planning MDE 0.0; layer-20
+  ΔAUPRC `+0.0245` CI `[0.0031,0.0460]` vs best nuisance `tfidf_word_char`; CV selected
+  `C=0.1` all layers; MLP-64 layer-20 mean AUPRC `0.9585`; variant subset canonical
+  last-prompt-token best layer-15 `0.9583`, current-turn-only `0.8926`). `candidate_lock.json`
+  built with `include_candidate_2=true` (layers `[17,20,21]`), `served_model` pinned,
+  P0/curve/variant/record/feature hashes, and committed root `phase4_lock.sha256`
+  (`d71678…`). `src/phase4_eval_runner.py` added outside frozen `src/crisis` only to
+  normalize the baseline-equal report `deployment_check=None` after the lock.
+- **P3 locked evaluation (2026-12-31):** lock verified; candidate 1 = layer 20 =
+  baseline, H3 not run; test metrics match P0 baseline exactly (AUROC/AUPRC
+  `0.9323/0.8845`, `R_q=0.4238`, confirm recall `203/479`, clean FPR `13/1250`,
+  continuation FPR `303/2569`, frozen `2/17`, `0/8`, `0/75`); harm bounds pass
+  (`0.0104`, `0.08125`/delta `0`); test bake-off candidate margin fails vs
+  `tfidf_word_char` (ΔAUPRC `-0.0010`, CI `[-0.0338,0.0339]`; Δ`R_q` `+0.0073`, CI
+  `[-0.1626,0.1300]`); near-dup sensitivity AUPRC `0.8792`; variant test metrics and
+  exploratory candidate 2 (AUPRC `0.9053`, `R_q=0.4718`, C-matched Δ`R_q` `-0.0261`,
+  CI `[-0.1047,0.0645]`) written. Two reporting-only failed attempts (`deployment_check`
+  None, then runner recursion) logged; third attempt succeeded. P2 not run (stability
+  gate `<50%`); F029 unchanged, no production promotion.
 
 ## 10. Risks, limitations and ethics
 
@@ -989,14 +1068,12 @@ the grid. Until experiments are frozen, no phase-4 result enters the IJCAI submi
   the current baseline exactly (`/tmp/phase4_ref`); `threshold_at_fpr` and helper
   signatures are pinned by tests; `transformers 5.19.0` exposes
   `Qwen3Model.layers`/`embed_tokens` for hooks. Phase-4 `phase4_baselines`/`phase4_extract`
-  implementation is pending remote P0 execution. Remaining unverified premises:
-  (ii) whether serving `l1` via the existing `extraction_layers` contract requires no
-  code change beyond an approved `CRISIS_LAYERS` config/artifact update when `l1` is not
-  in the production 8-layer list; (iii) CPU/remote runtime of 29× LR-C-CV + MLP-64s +
-  5 permutations and thousands of bootstrap replicates (smoke measures extraction rows/s,
-  not CPU probe/bootstrap time — measure these too in P1 smoke); (iv) external literature
-  claims summarized here were checked against abstracts/reports in earlier reviews, not
-  re-verified in this pass.
+  implementation completed and remote P0a/P0b/P1/P3 executed (2026-12-31). Resolved
+  premises: `l1=20` is already in the production 8-layer extraction list (no new serving
+  layer-list change needed; P3 used verified cached 8-layer vLLM features); P1 CPU sweep
+  took 1,584 s on the remote box (permutations 788 s, MLP-64 259 s, CV 339 s); external
+  literature claims summarized here were checked against abstracts/reports in earlier
+  reviews, not re-verified in this pass.
 - **Numeric drift/serving gap:** HF/PEFT vs vLLM differences checked by parity gate;
   final deployable single-layer candidate re-extracted through vLLM before any gate
   change; `CRISIS_ROUTER`/fail-open unchanged. Production 8-layer multi-layer extraction
@@ -1045,3 +1122,4 @@ authoritative; superseded line values are intentionally not repeated here).
 | P0b parity amendment (2026-12-31): original classifier mean-abs-prob-diff gate ≤0.01 failed at 0.022420 on bf16 HF/PEFT vs vLLM drift; vector/token/rank/decision gates passed; same-HF batch1-vs-batched drift 0.020900 | Pre-P1/pre-lock engineering amendment to ≤0.03 with full provenance/diagnostics and archived failed report; all other gates unchanged; no P1/test-label scoring before amendment; recorded in `parity.json.gate_amendment` and §4.2 |
 | P1 implementation clarifications pre-lock (2026-12-31): manifest algorithm/counts (1517 rows), length-matched = canonical token suffix, minimal variant matrix, 3-fold dialogue-grouped CV grid, parallel single-thread MLP, shared 2000-rep bootstrap default_rng(42), variant controls on subset | Recorded in §5 pre-lock; no test labels scored; locks include manifest hash/probe hashes/curve hash |
 | Phase 3 superseded baseline (2026-12-27 update): CRADLE-only 8-layer extraction, selected layer 20, threshold 0.998901, tracked artifact with `extraction_layers`; old layer-18 addendum/CRADLE+ICON runs now historical §10.2/§10.3 | Phase 4 anchored to current layer-20 baseline throughout; parity gate uses current 8-layer production list and tracked layer-20 classifier; P3 compares against same-backend layer-20 refit and supports `extraction_layers` contract; old layer-18 numbers retained only as historical context (§2, §4.2, §7, §10, this record) |
+| P1/P3 lock and reporting review (2026-12-31): forgeable unlock context, unpinned variant/P0/curve inputs, fresh-vLLM provenance, candidate-2 C comparator, clean-row slice/Brier gaps, baseline-equal report None/recursion | Opaque token-bound unlock context; all lock inputs pinned and verified (variants, P0 reports, curve/HF features); fresh-vLLM model/layer assertion + probe parity check; C-matched comparator; slice/Brier fields; report normalization in non-frozen `src/phase4_eval_runner.py`; all test attempts logged; final locked_eval succeeded with unchanged lock |
