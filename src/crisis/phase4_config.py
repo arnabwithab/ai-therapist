@@ -471,6 +471,17 @@ def _validate_layer_list(value, name):
         raise ValueError(f"candidate lock field {name} must be strictly ascending unique integers")
 
 
+def deterministic_random_layers(l_star):
+    """Pre-registered rng(45) draw of 2 layers from 1..27 excluding L*."""
+    import numpy as np
+
+    rng = np.random.default_rng(RANDOM_LAYER_SEED)
+    candidates = [layer for layer in range(1, 28) if int(layer) != int(l_star)]
+    return sorted(
+        int(layer) for layer in rng.choice(candidates, size=RANDOM_LAYER_COUNT, replace=False)
+    )
+
+
 def validate_candidate_lock(lock):
     """Validate candidate lock schema and frozen recipe values (no filesystem/git)."""
     if not isinstance(lock, dict):
@@ -585,6 +596,13 @@ def validate_candidate_lock(lock):
         )
     if "near_duplicate" not in p0_defs or not isinstance(p0_defs["near_duplicate"], dict):
         raise ValueError("p0_bakeoff_definitions.near_duplicate must be an object")
+    control_subset = p0_defs.get("control_subset")
+    if not isinstance(control_subset, dict):
+        raise ValueError("p0_bakeoff_definitions.control_subset must be an object")  # noqa: TRY004
+    if control_subset.get("manifest_sha256") != CONTROL_SUBSET_MANIFEST_SHA256:
+        raise ValueError("p0_bakeoff_definitions.control_subset manifest hash mismatch")
+    if control_subset.get("counts") != CONTROL_SUBSET_COUNTS:
+        raise ValueError("p0_bakeoff_definitions.control_subset counts mismatch")
 
     planning_mde = lock["planning_mde"]
     if not isinstance(planning_mde, dict):
@@ -595,6 +613,8 @@ def validate_candidate_lock(lock):
         raise ValueError("planning_mde.se_val must be a non-negative finite number")
     if not isinstance(planning_mde.get("method"), str) or not planning_mde["method"].strip():
         raise ValueError("planning_mde.method must be a non-empty string")
+    if planning_mde.get("method") == "missing_in_curve":
+        raise ValueError("planning_mde must be computed from val selection, not missing")
 
     h2 = lock["h2_manifest"]
     if not isinstance(h2, dict):
@@ -634,6 +654,12 @@ def validate_candidate_lock(lock):
         raise ValueError("h2_manifest.random_layers must be distinct 1..27 excluding L_star")
     if len(set(random_layers)) != len(random_layers):
         raise ValueError("h2_manifest.random_layers must be distinct 1..27 excluding L_star")
+    expected_random_layers = deterministic_random_layers(l_star)
+    if random_layers != expected_random_layers:
+        raise ValueError(
+            f"h2_manifest.random_layers must equal deterministic rng(45) draw "
+            f"{expected_random_layers}"
+        )
     return lock
 
 
@@ -682,13 +708,14 @@ def verify_candidate_lock(
     hash_path = data_dir / CANDIDATE_LOCK_HASH_FILENAME
     if not lock_path.is_file():
         raise Phase4LockError(f"required lock artifact missing: {lock_path}")
+    if not hash_path.is_file():
+        raise Phase4LockError(f"required lock hash sidecar missing: {hash_path}")
     raw = lock_path.read_bytes()
     lock_hash = sha256_bytes(raw)
-    if hash_path.is_file():
-        hash_text = hash_path.read_text(encoding="utf-8").strip()
-        tokens = hash_text.split()
-        if not tokens or tokens[0] != lock_hash:
-            raise Phase4LockError("candidate_lock.sha256 does not match candidate_lock.json")
+    hash_text = hash_path.read_text(encoding="utf-8").strip()
+    tokens = hash_text.split()
+    if not tokens or tokens[0] != lock_hash:
+        raise Phase4LockError("candidate_lock.sha256 does not match candidate_lock.json")
     try:
         lock = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:

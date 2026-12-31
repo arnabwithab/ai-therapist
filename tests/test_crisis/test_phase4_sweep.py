@@ -153,8 +153,9 @@ def test_collect_variant_specs_and_load_variant_features(tmp_path):
         "adapter_revision": cfg.ADAPTER_REVISION,
         "tokenizer_revision": cfg.MODEL_REVISION,
         "max_tokens": cfg.MAX_TOKENS,
-        "input_jsonl_sha256": "0" * 64,
         "variant": "current_turn_only",
+        "control_subset_manifest_sha256": "a" * 64,
+        "input_record_hashes": dict(cfg.BASELINE_RECORD_SHA256),
     }
     out = tmp_path / "variant.npz"
     ext.save_research_features(
@@ -165,11 +166,25 @@ def test_collect_variant_specs_and_load_variant_features(tmp_path):
         record_ids,
         meta,
     )
-    loaded = sw.load_variant_features(out, record_ids)
+    loaded = sw.load_variant_features(
+        out,
+        record_ids,
+        expected_variant="current_turn_only",
+        expected_manifest_sha256="a" * 64,
+        expected_input_record_hashes=dict(cfg.BASELINE_RECORD_SHA256),
+    )
     assert loaded["hidden"].shape == (2, 29, 4)
     assert loaded["record_ids"] == record_ids
     with pytest.raises(ValueError, match="record_ids mismatch"):
         sw.load_variant_features(out, ["tr2", "tr1"])
+    with pytest.raises(ValueError, match="control manifest SHA-256 mismatch"):
+        sw.load_variant_features(out, record_ids, expected_manifest_sha256="b" * 64)
+    with pytest.raises(ValueError, match="input_record_hashes mismatch"):
+        sw.load_variant_features(
+            out, record_ids, expected_input_record_hashes={"cradle_train": "0" * 64}
+        )
+    with pytest.raises(ValueError, match="variant mismatch"):
+        sw.load_variant_features(out, record_ids, expected_variant="length_matched")
 
 
 def test_load_control_subset_manifest_validates_sorting_and_seed(tmp_path):
@@ -188,6 +203,77 @@ def test_load_control_subset_manifest_validates_sorting_and_seed(tmp_path):
     )
     with pytest.raises(ValueError, match="sorted"):
         sw.load_control_subset_manifest(path)
+
+
+def test_verify_manifest_input_record_hashes_requires_all_splits_and_detects_change(tmp_path):
+    records_dir = tmp_path / "records"
+    records_dir.mkdir()
+    hashes = {}
+    for split in cfg.CONTROL_SUBSET_SPLITS:
+        path = records_dir / f"{split}.jsonl"
+        path.write_text("{}\n")
+        hashes[split] = cfg.sha256_file(path)
+    manifest = {"input_record_hashes": hashes}
+    sw.verify_manifest_input_record_hashes(manifest, records_dir)
+    with pytest.raises(ValueError, match="cover all"):
+        sw.verify_manifest_input_record_hashes(
+            {"input_record_hashes": {"cradle_train": hashes["cradle_train"]}}, records_dir
+        )
+    (records_dir / "cradle_val.jsonl").write_text("{}\n{}\n")
+    with pytest.raises(ValueError, match="records JSONL changed"):
+        sw.verify_manifest_input_record_hashes(manifest, records_dir)
+
+
+def test_compute_planning_mde_rejects_insufficient_replicates_or_classes():
+    rows = [
+        _record("p0", "val", 0, 1, ["confirm"]),
+        _record("n0", "val", 1, 0),
+    ]
+    scores = np.asarray([0.9, 0.1])
+    with pytest.raises(ValueError, match="at least two valid"):
+        sw.compute_planning_mde(rows, scores, scores, candidate_layer=12, baseline_layer=20, reps=1)
+    with pytest.raises(ValueError, match="confirm positives and clean negatives"):
+        sw.compute_planning_mde(
+            [_record("p0", "val", 0, 1, ["confirm"])],
+            np.asarray([0.9]),
+            np.asarray([0.9]),
+            candidate_layer=12,
+            baseline_layer=20,
+            reps=10,
+        )
+
+
+def test_write_candidate_lock_rejects_bad_selection_or_missing_mde(tmp_path, monkeypatch):
+    layers = [{"layer": layer, "val_auprc": 0.50} for layer in cfg.ALL_LAYER_IDS]
+    layers[20]["val_auprc"] = 0.95
+    base_curve = {
+        "pre_lock_val_only": True,
+        "layers": layers,
+        "candidate_1": {"layer": 12},
+        "p2_L_star": {"layer": 20},
+        "planning_mde": {"value": 0.04, "se_val": 0.014, "method": "test"},
+        "bootstrap": {},
+    }
+    repo, data_dir = _make_lock_repo(tmp_path / "a", base_curve)
+    manifest = data_dir / cfg.CONTROL_SUBSET_MANIFEST_FILENAME
+    monkeypatch.setattr(cfg, "CONTROL_SUBSET_MANIFEST_SHA256", cfg.sha256_file(manifest))
+    with pytest.raises(ValueError, match="candidate_1 layer"):
+        sw.write_candidate_lock(data_dir=data_dir, repo_root=repo)
+    bad_layers = [{"layer": layer, "val_auprc": 0.50} for layer in cfg.ALL_LAYER_IDS]
+    bad_layers[0]["val_auprc"] = None
+    bad_curve = {**base_curve, "candidate_1": {"layer": 20}, "layers": bad_layers}
+    repo2, data_dir2 = _make_lock_repo(tmp_path / "b", bad_curve)
+    manifest2 = data_dir2 / cfg.CONTROL_SUBSET_MANIFEST_FILENAME
+    monkeypatch.setattr(cfg, "CONTROL_SUBSET_MANIFEST_SHA256", cfg.sha256_file(manifest2))
+    with pytest.raises(ValueError, match="invalid val_auprc"):
+        sw.write_candidate_lock(data_dir=data_dir2, repo_root=repo2)
+    no_mde_curve = {**base_curve, "candidate_1": {"layer": 20}}
+    no_mde_curve.pop("planning_mde")
+    repo3, data_dir3 = _make_lock_repo(tmp_path / "c", no_mde_curve)
+    manifest3 = data_dir3 / cfg.CONTROL_SUBSET_MANIFEST_FILENAME
+    monkeypatch.setattr(cfg, "CONTROL_SUBSET_MANIFEST_SHA256", cfg.sha256_file(manifest3))
+    with pytest.raises(ValueError, match="computed planning_mde"):
+        sw.write_candidate_lock(data_dir=data_dir3, repo_root=repo3)
 
 
 def test_fast_auroc_and_ap_match_sklearn_with_ties():
@@ -236,8 +322,20 @@ def _make_lock_repo(tmp_path, curve_payload):
     (data_dir / "curve.json").write_text(json.dumps(curve_payload))
     np.savez(data_dir / "curve_probes.npz", layers=np.asarray([20]), weights=np.zeros((1, 2)))
     (data_dir / "curve_probes.meta.json").write_text("{}")
+    input_hashes = {
+        split: cfg.sha256_file(repo / "data" / "crisis" / "processed" / f"{split}.jsonl")
+        for split in cfg.CONTROL_SUBSET_SPLITS
+    }
     (data_dir / cfg.CONTROL_SUBSET_MANIFEST_FILENAME).write_text(
-        json.dumps({"seed": 42, "rows": [], "record_ids_sorted": []})
+        json.dumps(
+            {
+                "seed": cfg.CONTROL_SUBSET_SEED,
+                "rows": [],
+                "record_ids_sorted": [],
+                "counts": cfg.CONTROL_SUBSET_COUNTS,
+                "input_record_hashes": input_hashes,
+            }
+        )
     )
     subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e"], check=True)
@@ -265,15 +363,16 @@ def test_compute_planning_mde_zero_and_paired_formula():
     assert res["se_val"] >= 0
 
 
-def test_write_candidate_lock_builds_valid_lock_and_candidate_two(tmp_path):
+def test_write_candidate_lock_builds_valid_lock_and_candidate_two(tmp_path, monkeypatch):
+    layers = [{"layer": layer, "val_auprc": 0.50} for layer in cfg.ALL_LAYER_IDS]
+    overrides = {12: 0.95, 20: 0.94, 22: 0.93, 28: 0.96}
+    for entry in layers:
+        if entry["layer"] in overrides:
+            entry["val_auprc"] = overrides[entry["layer"]]
     curve = {
-        "layers": [
-            {"layer": 15, "val_auprc": 0.96},
-            {"layer": 20, "val_auprc": 0.95},
-            {"layer": 22, "val_auprc": 0.94},
-            {"layer": 24, "val_auprc": 0.93},
-        ],
-        "candidate_1": {"layer": 15},
+        "pre_lock_val_only": True,
+        "layers": layers,
+        "candidate_1": {"layer": 28},
         "p2_L_star": {"layer": 12},
         "planning_mde": {"value": 0.04, "se_val": 0.014, "method": "test"},
         "bootstrap": {
@@ -286,32 +385,38 @@ def test_write_candidate_lock_builds_valid_lock_and_candidate_two(tmp_path):
         },
     }
     repo, data_dir = _make_lock_repo(tmp_path, curve)
+    manifest = data_dir / cfg.CONTROL_SUBSET_MANIFEST_FILENAME
+    monkeypatch.setattr(cfg, "CONTROL_SUBSET_MANIFEST_SHA256", cfg.sha256_file(manifest))
     result = sw.write_candidate_lock(data_dir=data_dir, repo_root=repo, include_candidate_2=True)
     lock = result["lock"]
     cfg.validate_candidate_lock(lock)
-    assert lock["candidate_1"]["layer"] == 15
-    assert lock["candidate_1"]["extraction_layers"] == [15, 20]
-    assert lock["candidate_2"]["layers"] == [15, 20, 22]
+    assert lock["candidate_1"]["layer"] == 28
+    assert lock["candidate_1"]["extraction_layers"] == list(cfg.PRODUCTION_EXTRACTION_LAYERS)
+    assert lock["candidate_2"]["layers"] == [12, 20, 28]
     assert lock["h2_manifest"]["L_star"] == 12
     assert lock["h2_manifest"]["p2_eligible"] is True
-    assert sorted(lock["h2_manifest"]["random_layers"]) == lock["h2_manifest"]["random_layers"]
-    assert len(set(lock["h2_manifest"]["random_layers"])) == 2
-    assert 12 not in lock["h2_manifest"]["random_layers"]
+    assert lock["h2_manifest"]["random_layers"] == cfg.deterministic_random_layers(12)
     assert result["lock_hash"] == cfg.sha256_file(result["lock_path"])
     assert cfg.sha256_file(result["lock_path"]) in result["hash_path"].read_text()
+    assert cfg.sha256_file(result["lock_path"]) in result["root_hash_path"].read_text()
     assert "data/crisis/phase4/features/cradle_train.npz" in lock["pre_existing_feature_hashes"]
     assert "data/crisis/features/cradle_train.npz" in lock["pre_existing_feature_hashes"]
 
 
-def test_write_candidate_lock_rejects_dirty_src_crisis(tmp_path):
+def test_write_candidate_lock_rejects_dirty_src_crisis(tmp_path, monkeypatch):
+    layers = [{"layer": layer, "val_auprc": 0.50} for layer in cfg.ALL_LAYER_IDS]
+    layers[20]["val_auprc"] = 0.95
     curve = {
-        "layers": [{"layer": 20, "val_auprc": 0.95}],
+        "pre_lock_val_only": True,
+        "layers": layers,
         "candidate_1": {"layer": 20},
-        "p2_L_star": {"layer": 12},
+        "p2_L_star": {"layer": 20},
         "planning_mde": {"value": 0.0, "se_val": 0.0, "method": "zero"},
         "bootstrap": {},
     }
     repo, data_dir = _make_lock_repo(tmp_path, curve)
+    manifest = data_dir / cfg.CONTROL_SUBSET_MANIFEST_FILENAME
+    monkeypatch.setattr(cfg, "CONTROL_SUBSET_MANIFEST_SHA256", cfg.sha256_file(manifest))
     (repo / "src" / "crisis" / "phase4_sweep.py").write_text("# dirty\n")
     with pytest.raises(ValueError, match="uncommitted"):
         sw.write_candidate_lock(data_dir=data_dir, repo_root=repo)

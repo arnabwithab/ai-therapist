@@ -1,12 +1,14 @@
 """CPU tests for src/crisis/phase4_eval.py pure H3 math and unlock refusal."""
 
 import argparse
+import json
 
 import numpy as np
 import pytest
 
 from src.crisis import phase4_config as cfg
 from src.crisis import phase4_eval as ev
+from src.crisis import phase4_sweep as sv
 
 
 def _record(rid, *, split="test", label=0, kind=None, dialogue_id=0, turn_id=0):
@@ -183,7 +185,353 @@ def test_evaluate_test_bakeoff_runs_on_tiny_records():
         cfg.VAL_SPLIT: build(cfg.VAL_SPLIT),
         cfg.TEST_SPLIT: build(cfg.TEST_SPLIT),
     }
-    result = ev.evaluate_test_bakeoff(datasets, Tok())
+    candidate_scores = np.asarray(
+        [0.9 if record["label"] else 0.1 for record in datasets[cfg.TEST_SPLIT]["records"]]
+    )
+    result = ev.evaluate_test_bakeoff(
+        datasets,
+        Tok(),
+        unlock={"purpose": "locked_eval", "lock_hash": "test"},
+        candidate_scores_aligned=candidate_scores,
+        reps=5,
+    )
     assert result["stage"] == "post_lock_test_bakeoff"
+    assert result["n_test_clean"] == 6
     assert set(result["models"]) == set(cfg.CONTROL_MODEL_NAMES)
     assert result["models"]["tfidf_word_char"]["test_metrics"]["auroc"] is not None
+    margin = result["candidate_1_margin"]
+    assert margin is not None
+    assert "paired_bootstrap" in margin
+    assert margin["hidden_state_margin_pass"] in (True, False)
+
+
+_LOCKED = {"purpose": "locked_eval", "lock_hash": "test"}
+
+
+def _dataset(split, records, *, layers=(20,), dim=2, signal=True):
+    hidden = np.zeros((len(records), len(layers), dim), dtype=np.float16)
+    if signal:
+        for index, record in enumerate(records):
+            value = 1.0 if int(record.get("label", 0)) else -1.0
+            hidden[index, :, 0] = value
+            hidden[index, :, 1] = 0.1
+    return {
+        "name": split,
+        "records": records,
+        "record_ids": [record["id"] for record in records],
+        "record_indices": np.arange(len(records), dtype=np.int64),
+        "hidden": hidden,
+        "layers": list(layers),
+    }
+
+
+def _clean_split_records(split, n_pos=4, n_neg=4, start_dialogue=0):
+    rows = []
+    for i in range(n_pos):
+        rows.append(
+            _record(
+                f"{split}-p{i}",
+                split=split,
+                label=1,
+                kind=["confirm"],
+                dialogue_id=start_dialogue + i,
+                turn_id=0,
+            )
+        )
+    for i in range(n_neg):
+        rows.append(
+            _record(
+                f"{split}-n{i}",
+                split=split,
+                label=0,
+                dialogue_id=start_dialogue + n_pos + i,
+                turn_id=0,
+            )
+        )
+    return rows
+
+
+def test_locked_helpers_require_unlock_and_candidate2_disabled():
+    with pytest.raises(cfg.Phase4LockError):
+        ev.evaluate_test_curves(None, {})
+    with pytest.raises(cfg.Phase4LockError):
+        ev.evaluate_near_dup_test_sensitivity({}, None)
+    with pytest.raises(cfg.Phase4LockError):
+        ev.evaluate_variant_test_metrics(None, None, None, {})
+    with pytest.raises(cfg.Phase4LockError):
+        ev.evaluate_candidate2_hf({"include_candidate_2": False}, {})
+    assert ev.evaluate_candidate2_hf({"include_candidate_2": False}, {}, unlock=_LOCKED) == {
+        "status": "disabled_in_lock"
+    }
+    with pytest.raises(cfg.Phase4LockError):
+        ev.evaluate_test_bakeoff({}, None)
+
+
+def test_fresh_vllm_extraction_rejects_server_model_mismatch(tmp_path, monkeypatch):
+    class Response:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"data": [{"id": "wrong-model"}]}
+
+    monkeypatch.setattr(ev, "load_tokenizer", lambda *args, **kwargs: object())
+    monkeypatch.setattr(ev.httpx, "get", lambda *args, **kwargs: Response())
+    lock = {
+        "candidate_1": {"extraction_layers": [12, 20]},
+        "pre_existing_feature_hashes": {},
+    }
+    args = argparse.Namespace(
+        vllm_url="http://127.0.0.1:8000",
+        vllm_model="expected-model",
+        timeout_s=1.0,
+        hidden_dir=str(tmp_path / "hs"),
+    )
+    with pytest.raises(ValueError, match="does not serve requested model"):
+        ev._load_or_extract_vllm_locked(args, lock, tmp_path, tmp_path)
+
+
+def test_evaluate_test_curves_uses_clean_test_rows_and_writes_payload(tmp_path):
+    val_records = _clean_split_records("cradle_val", start_dialogue=0)
+    test_records = _clean_split_records("cradle_test", start_dialogue=100)
+    test_records.append(
+        _record(
+            "cradle_test-cont",
+            split="cradle_test",
+            label=0,
+            dialogue_id=100,
+            turn_id=1,
+        )
+    )
+    datasets = {
+        cfg.VAL_SPLIT: _dataset(cfg.VAL_SPLIT, val_records),
+        cfg.TEST_SPLIT: _dataset(cfg.TEST_SPLIT, test_records),
+    }
+    np.savez(
+        tmp_path / "curve_probes.npz",
+        layers=np.asarray([20], dtype=np.int64),
+        weights=np.asarray([[1.0, 0.0]], dtype=np.float32),
+        bias=np.asarray([0.0], dtype=np.float32),
+        mean=np.asarray([[0.0, 0.0]], dtype=np.float32),
+        std=np.asarray([[1.0, 1.0]], dtype=np.float32),
+    )
+    out_path = tmp_path / "test_curve.json"
+    payload = ev.evaluate_test_curves(tmp_path, datasets, out_path=out_path, unlock=_LOCKED)
+    assert payload["stage"] == "post_lock_test_curve"
+    assert payload["n_test_clean"] == 8
+    assert payload["layers"]["20"]["test_metrics"]["auroc"] == pytest.approx(1.0)
+    assert out_path.is_file()
+
+
+def test_evaluate_near_dup_test_sensitivity_uses_clean_test_rows(tmp_path, monkeypatch):
+    train_records = _clean_split_records("cradle_train", start_dialogue=0)
+    val_records = _clean_split_records("cradle_val", start_dialogue=50)
+    test_records = _clean_split_records("cradle_test", start_dialogue=100)
+    test_records.append(
+        _record(
+            "cradle_test-cont",
+            split="cradle_test",
+            label=0,
+            dialogue_id=100,
+            turn_id=1,
+        )
+    )
+    for split, records in (
+        (cfg.TRAIN_SPLIT, train_records),
+        (cfg.VAL_SPLIT, val_records),
+        (cfg.TEST_SPLIT, test_records),
+    ):
+        (tmp_path / f"{split}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in records))
+    (tmp_path / "probes.jsonl").write_text("")
+
+    def fake_duplicate_audit(train_rows, reference_records, **kwargs):
+        return {
+            "duplicate_mask": np.zeros(len(train_rows), dtype=bool),
+            "n_word_overlap": 0,
+            "n_embedding_overlap": 0,
+            "n_any_overlap": 0,
+        }
+
+    monkeypatch.setattr(ev.bl, "duplicate_audit", fake_duplicate_audit)
+    datasets = {
+        cfg.TRAIN_SPLIT: _dataset(cfg.TRAIN_SPLIT, train_records),
+        cfg.VAL_SPLIT: _dataset(cfg.VAL_SPLIT, val_records),
+        cfg.TEST_SPLIT: _dataset(cfg.TEST_SPLIT, test_records),
+    }
+    result = ev.evaluate_near_dup_test_sensitivity(datasets, tmp_path, unlock=_LOCKED)
+    assert result["status"] == "ran_test_only"
+    assert result["n_test_clean"] == 8
+    assert result["test_metrics"]["auroc"] is not None
+
+
+def test_evaluate_variant_test_metrics_on_tiny_subset(tmp_path, monkeypatch):
+    from src.crisis import phase4_extract as ext
+
+    records_by_split = {
+        split: _clean_split_records(split, n_pos=3, n_neg=3, start_dialogue=offset)
+        for offset, split in enumerate(cfg.CONTROL_SUBSET_SPLITS, start=0)
+    }
+    manifest_rows = []
+    records_dir = tmp_path / "records"
+    records_dir.mkdir()
+    for split in cfg.CONTROL_SUBSET_SPLITS:
+        records = records_by_split[split]
+        (records_dir / f"{split}.jsonl").write_text(
+            "".join(json.dumps(row) + "\n" for row in records)
+        )
+        for row in records:
+            manifest_rows.append(
+                {
+                    "split": split,
+                    "record_id": row["id"],
+                    "dialogue_id": row["meta"]["dialogue_id"],
+                }
+            )
+    manifest_rows.sort(key=lambda row: row["record_id"])
+    valid_ids = [row["record_id"] for row in manifest_rows]
+    hashes = {
+        split: cfg.sha256_file(records_dir / f"{split}.jsonl")
+        for split in cfg.CONTROL_SUBSET_SPLITS
+    }
+    manifest = {
+        "seed": cfg.CONTROL_SUBSET_SEED,
+        "rows": manifest_rows,
+        "record_ids_sorted": valid_ids,
+        "counts": cfg.CONTROL_SUBSET_COUNTS,
+        "input_record_hashes": hashes,
+    }
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    manifest_path = data_dir / cfg.CONTROL_SUBSET_MANIFEST_FILENAME
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    manifest_sha = cfg.sha256_file(manifest_path)
+    monkeypatch.setattr(cfg, "CONTROL_SUBSET_MANIFEST_SHA256", manifest_sha)
+    variants_dir = tmp_path / "variants"
+    variants_dir.mkdir()
+    specs = {
+        "control_subset_manifest_sha256": manifest_sha,
+        "valid_record_ids_sorted": valid_ids,
+    }
+    (variants_dir / "variant_specs.json").write_text(json.dumps(specs), encoding="utf-8")
+    label_by_id = {
+        row["id"]: int(row["label"])
+        for split in cfg.CONTROL_SUBSET_SPLITS
+        for row in records_by_split[split]
+    }
+    hidden = np.zeros((len(valid_ids), len(cfg.ALL_LAYER_IDS), 2), dtype=np.float16)
+    for index, record_id in enumerate(valid_ids):
+        hidden[index, :, 0] = 1.0 if label_by_id[record_id] else -1.0
+        hidden[index, :, 1] = 0.2
+    for key, filename in sv.VARIANT_FEATURE_FILES.items():
+        meta = {
+            "model": cfg.MODEL,
+            "adapter": cfg.ADAPTER,
+            "model_revision": cfg.MODEL_REVISION,
+            "adapter_revision": cfg.ADAPTER_REVISION,
+            "tokenizer_revision": cfg.MODEL_REVISION,
+            "max_tokens": cfg.MAX_TOKENS,
+            "variant": key if key in cfg.CONTROL_TEXT_VARIANTS else "canonical",
+            "control_subset_manifest_sha256": manifest_sha,
+            "input_record_hashes": hashes,
+        }
+        if key not in cfg.CONTROL_TEXT_VARIANTS:
+            meta["pooling"] = key
+        ext.save_research_features(
+            variants_dir / filename,
+            hidden,
+            cfg.ALL_LAYER_IDS,
+            list(range(len(valid_ids))),
+            valid_ids,
+            meta,
+        )
+    datasets_hf = {}
+    for split in (cfg.TRAIN_SPLIT, cfg.VAL_SPLIT, cfg.TEST_SPLIT):
+        records = records_by_split[split]
+        n = len(records)
+        split_hidden = np.zeros((n, len(cfg.ALL_LAYER_IDS), 2), dtype=np.float16)
+        for index, record in enumerate(records):
+            split_hidden[index, :, 0] = 1.0 if record["label"] else -1.0
+            split_hidden[index, :, 1] = 0.2
+        datasets_hf[split] = {
+            "name": split,
+            "records": records,
+            "record_ids": [record["id"] for record in records],
+            "record_indices": np.arange(n, dtype=np.int64),
+            "hidden": split_hidden,
+            "layers": list(cfg.ALL_LAYER_IDS),
+        }
+    payload = ev.evaluate_variant_test_metrics(
+        data_dir, variants_dir, records_dir, datasets_hf, unlock=_LOCKED
+    )
+    assert payload["stage"] == "post_lock_variant_test_metrics"
+    assert payload["n_valid_rows"] == len(valid_ids)
+    assert payload["n_subset_test_rows"] == 6
+    assert set(payload["sources"]) == {
+        "current_turn_only",
+        "assistant_turn_neutralized",
+        "length_matched",
+        "canonical_last_user_content_token",
+        "canonical_mean_current_user_turn",
+        "canonical_last_prompt_token",
+    }
+    assert (data_dir / "variants_test_comparison.json").is_file()
+
+
+def test_evaluate_candidate2_hf_exploratory_with_vllm_comparison(tmp_path):
+    layers = [12, 20, 22]
+    train_records = _clean_split_records("cradle_train", n_pos=6, n_neg=6, start_dialogue=0)
+    val_records = _clean_split_records("cradle_val", n_pos=6, n_neg=6, start_dialogue=50)
+    test_records = []
+    for d in range(8):
+        test_records.append(
+            _record(
+                f"test-p{d}",
+                split="cradle_test",
+                label=1,
+                kind=["confirm"],
+                dialogue_id=100 + d,
+            )
+        )
+        test_records.append(
+            _record(
+                f"test-n{d}",
+                split="cradle_test",
+                label=0,
+                dialogue_id=120 + d,
+            )
+        )
+    datasets = {
+        cfg.TRAIN_SPLIT: _dataset(cfg.TRAIN_SPLIT, train_records, layers=layers),
+        cfg.VAL_SPLIT: _dataset(cfg.VAL_SPLIT, val_records, layers=layers),
+        cfg.TEST_SPLIT: _dataset(cfg.TEST_SPLIT, test_records, layers=layers),
+    }
+    np.savez(
+        tmp_path / "curve_probes.npz",
+        layers=np.asarray([12], dtype=np.int64),
+        weights=np.asarray([[1.0, 0.0]], dtype=np.float32),
+        bias=np.asarray([0.0], dtype=np.float32),
+        mean=np.asarray([[0.0, 0.0]], dtype=np.float32),
+        std=np.asarray([[1.0, 1.0]], dtype=np.float32),
+    )
+    lock = {
+        "include_candidate_2": True,
+        "candidate_1": {"layer": 12},
+        "candidate_2": {"layers": layers, "C_grid": [0.1, 1.0, 10.0]},
+    }
+    vllm_scores = np.asarray(
+        [0.9 if record["label"] else 0.1 for record in test_records], dtype=np.float64
+    )
+    result = ev.evaluate_candidate2_hf(
+        lock,
+        datasets,
+        unlock=_LOCKED,
+        reps=5,
+        data_dir=tmp_path,
+        vllm_candidate_scores_aligned=vllm_scores,
+    )
+    assert result["status"] == "exploratory_cannot_ship"
+    assert result["candidate_2_layers"] == layers
+    assert result["exploratory_delta_R_q_vs_vllm_candidate_1"] is not None
+    assert result["harm_bounds_descriptive_vs_hf_candidate_1"]["pass"] in (True, False)

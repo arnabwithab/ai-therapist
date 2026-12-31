@@ -362,7 +362,12 @@ def load_control_subset_manifest(path, *, verify_pinned=False):
 
 
 def verify_manifest_input_record_hashes(manifest, records_dir):
-    for split, expected in manifest.get("input_record_hashes", {}).items():
+    hashes = manifest.get("input_record_hashes")
+    if not isinstance(hashes, dict) or set(hashes) != set(cfg.CONTROL_SUBSET_SPLITS):
+        raise ValueError(
+            "control manifest input_record_hashes must cover all control subset splits"
+        )
+    for split, expected in hashes.items():
         actual = cfg.sha256_file(Path(records_dir) / f"{split}.jsonl")
         if actual != expected:
             raise ValueError(f"records JSONL changed for {split}; control manifest stale")
@@ -538,8 +543,7 @@ def extract_variant_features(
         "extraction_device": str(device),
         "extraction_backend": cfg.EXTRACTION_BACKEND_RESEARCH,
         "control_subset_manifest_sha256": manifest_sha,
-        "input_record_hashes": manifest.get("input_record_hashes", {}),
-        "input_jsonl_sha256": manifest_sha,
+        "input_record_hashes": manifest["input_record_hashes"],
         **versions,
     }
     summaries = {}
@@ -648,6 +652,8 @@ def load_variant_features(
     *,
     expected_variant=None,
     expected_pooling=None,
+    expected_manifest_sha256=None,
+    expected_input_record_hashes=None,
 ):
     """Load and verify a variant/pooling research feature npz + sidecar."""
     path = Path(path)
@@ -673,6 +679,16 @@ def load_variant_features(
         raise ValueError(f"{path}: variant mismatch")
     if expected_pooling is not None and sidecar.get("pooling") != expected_pooling:
         raise ValueError(f"{path}: pooling mismatch")
+    if (
+        expected_manifest_sha256 is not None
+        and sidecar.get("control_subset_manifest_sha256") != expected_manifest_sha256
+    ):
+        raise ValueError(f"{path}: control manifest SHA-256 mismatch")
+    if (
+        expected_input_record_hashes is not None
+        and sidecar.get("input_record_hashes") != expected_input_record_hashes
+    ):
+        raise ValueError(f"{path}: input_record_hashes mismatch")
     record_ids = sidecar.get("record_ids")
     if record_ids != list(expected_record_ids):
         raise ValueError(f"{path}: record_ids mismatch")
@@ -1653,6 +1669,8 @@ def compute_planning_mde(
     for index, record in enumerate(rows):
         groups.setdefault(bl.dialogue_key(record), []).append(index)
     group_indices = [np.asarray(groups[key], dtype=np.int64) for key in sorted(groups)]
+    if not confirm_all.any() or not clean_neg.any():
+        raise ValueError("planning MDE requires confirm positives and clean negatives")
     rng = np.random.default_rng(int(seed))
     deltas = []
     for _ in range(int(reps)):
@@ -1673,10 +1691,9 @@ def compute_planning_mde(
             cfg.TARGET_FPR,
         )
         deltas.append(cand_rq - base_rq)
-    if len(deltas) > 1:
-        se_val = float(np.std(np.asarray(deltas, dtype=np.float64), ddof=1))
-    else:
-        se_val = 0.0
+    if len(deltas) < 2:
+        raise ValueError("planning MDE requires at least two valid bootstrap replicates")
+    se_val = float(np.std(np.asarray(deltas, dtype=np.float64), ddof=1))
     return {
         "value": float(cfg.MDE_MULTIPLIER * se_val),
         "se_val": se_val,
@@ -1824,15 +1841,37 @@ def write_candidate_lock(
     if not curve_path.is_file():
         raise FileNotFoundError(f"curve.json not found: {curve_path}")
     curve = json.loads(curve_path.read_text(encoding="utf-8"))
+    if curve.get("pre_lock_val_only") is not True:
+        raise ValueError("curve.json must be a pre-lock val-only curve")
     entries = curve.get("layers") or []
     if not entries:
         raise ValueError("curve.json has no layer entries")
+    entry_layers = [int(entry["layer"]) for entry in entries]
+    if entry_layers != list(cfg.ALL_LAYER_IDS):
+        raise ValueError("curve.json must contain exactly the 29 ordered layers 0..28")
+    for entry in entries:
+        score = entry.get("val_auprc")
+        if not cfg._is_number(score) or not 0.0 <= float(score) <= 1.0:
+            raise ValueError(f"curve layer {entry['layer']} has invalid val_auprc")
     l1 = int(curve["candidate_1"]["layer"])
     l_star = int(curve["p2_L_star"]["layer"])
     if l1 not in cfg.CANDIDATE_LAYER_DOMAIN:
         raise ValueError("candidate 1 layer out of range")
     if l_star not in cfg.P2_INTERVENTION_LAYER_DOMAIN:
         raise ValueError("L_star out of range")
+    derived_l1 = bl.select_best_val_layer(entries, domain=cfg.CANDIDATE_LAYER_DOMAIN)
+    derived_lstar = bl.select_best_val_layer(entries, domain=cfg.P2_INTERVENTION_LAYER_DOMAIN)
+    if int(derived_l1) != l1:
+        raise ValueError(f"curve candidate_1 layer {l1} != argmax val AUPRC {derived_l1}")
+    if int(derived_lstar) != l_star:
+        raise ValueError(f"curve p2_L_star layer {l_star} != argmax val AUPRC {derived_lstar}")
+    planning_mde = curve.get("planning_mde")
+    if not isinstance(planning_mde, dict) or planning_mde.get("method") in (
+        None,
+        "",
+        "missing_in_curve",
+    ):
+        raise ValueError("curve.json must contain a computed planning_mde")
     production = list(cfg.PRODUCTION_EXTRACTION_LAYERS)
     extraction_layers = production if l1 in production else sorted({l1, cfg.BASELINE_LAYER})
     candidate_1 = {
@@ -1862,11 +1901,7 @@ def write_candidate_lock(
             "threshold_operator": cfg.THRESHOLD_OPERATOR,
             "choice_rule": "val_top3_plus_layer20",
         }
-    rng = np.random.default_rng(cfg.RANDOM_LAYER_SEED)
-    candidates = [layer for layer in range(1, 28) if layer != l_star]
-    random_layers = sorted(
-        int(layer) for layer in rng.choice(candidates, size=cfg.RANDOM_LAYER_COUNT, replace=False)
-    )
+    random_layers = cfg.deterministic_random_layers(l_star)
     stability = (curve.get("bootstrap") or {}).get("peak_stability", {})
     p2_stable = stability.get("p2_L_star_domain_1_26", {})
     h2_manifest = {
@@ -1912,13 +1947,19 @@ def write_candidate_lock(
         "text_mode": cfg.NEAR_DUP_TEXT_MODE,
     }
     subset_manifest_path = data_dir / cfg.CONTROL_SUBSET_MANIFEST_FILENAME
+    if not subset_manifest_path.is_file():
+        raise FileNotFoundError(f"control subset manifest missing: {subset_manifest_path}")
+    subset_manifest = load_control_subset_manifest(subset_manifest_path, verify_pinned=True)
+    if subset_manifest.get("counts") != cfg.CONTROL_SUBSET_COUNTS:
+        raise ValueError("control subset manifest counts do not match pinned constants")
+    verify_manifest_input_record_hashes(
+        subset_manifest, repo_root / "data" / "crisis" / "processed"
+    )
     p0_defs = {
         "controls": list(cfg.CONTROL_MODEL_NAMES),
         "near_duplicate": near_dup,
         "control_subset": {
-            "manifest_sha256": (
-                cfg.sha256_file(subset_manifest_path) if subset_manifest_path.is_file() else None
-            ),
+            "manifest_sha256": cfg.CONTROL_SUBSET_MANIFEST_SHA256,
             "manifest_filename": cfg.CONTROL_SUBSET_MANIFEST_FILENAME,
             "seed": cfg.CONTROL_SUBSET_SEED,
             "target_rows": cfg.CONTROL_SUBSET_TARGET_ROWS,
@@ -1984,14 +2025,9 @@ def write_candidate_lock(
         "candidate_2": candidate_2,
         "p0_bakeoff_definitions": p0_defs,
         "h2_manifest": h2_manifest,
-        "planning_mde": curve.get("planning_mde")
-        or {
-            "value": 0.0,
-            "se_val": 0.0,
-            "method": "missing_in_curve",
-        },
+        "planning_mde": planning_mde,
         "control_subset_manifest_sha256": p0_defs["control_subset"]["manifest_sha256"],
-        "peak_stability": curve.get("bootstrap", {}).get("peak_stability"),
+        "peak_stability": (curve.get("bootstrap") or {}).get("peak_stability"),
         "curve_sha256": cfg.sha256_file(curve_path),
         "selection_backend": cfg.EXTRACTION_BACKEND_RESEARCH,
     }
@@ -2005,7 +2041,15 @@ def write_candidate_lock(
     lock_hash = cfg.sha256_file(lock_path)
     hash_path = data_dir / cfg.CANDIDATE_LOCK_HASH_FILENAME
     hash_path.write_text(f"{lock_hash}  {cfg.CANDIDATE_LOCK_FILENAME}\n", encoding="utf-8")
-    return {"lock_path": lock_path, "hash_path": hash_path, "lock_hash": lock_hash, "lock": lock}
+    root_hash_path = repo_root / cfg.TRACKED_LOCK_HASH_REL
+    root_hash_path.write_text(f"{lock_hash}  {cfg.CANDIDATE_LOCK_FILENAME}\n", encoding="utf-8")
+    return {
+        "lock_path": lock_path,
+        "hash_path": hash_path,
+        "root_hash_path": root_hash_path,
+        "lock_hash": lock_hash,
+        "lock": lock,
+    }
 
 
 def _load_records_maps(records_dir, splits):
@@ -2110,6 +2154,9 @@ def compute_variant_comparisons(
     if not specs_path.is_file():
         raise FileNotFoundError(f"variant specs missing: {specs_path}")
     specs = json.loads(specs_path.read_text(encoding="utf-8"))
+    manifest_sha = cfg.sha256_file(manifest_path)
+    if specs.get("control_subset_manifest_sha256") != manifest_sha:
+        raise ValueError("variant specs control manifest SHA-256 mismatch")
     valid_ids = list(specs["valid_record_ids_sorted"])
     rows = _subset_rows_from_manifest(records_dir, manifest, valid_ids)
     canonical_hidden = _main_subset_hidden(main_datasets, rows, valid_ids)
@@ -2121,6 +2168,8 @@ def compute_variant_comparisons(
                 variants_dir / filename,
                 valid_ids,
                 expected_variant=key,
+                expected_manifest_sha256=manifest_sha,
+                expected_input_record_hashes=manifest["input_record_hashes"],
             )
         else:
             loaded = load_variant_features(
@@ -2128,6 +2177,8 @@ def compute_variant_comparisons(
                 valid_ids,
                 expected_variant="canonical",
                 expected_pooling=key,
+                expected_manifest_sha256=manifest_sha,
+                expected_input_record_hashes=manifest["input_record_hashes"],
             )
         sources[source_name] = loaded["hidden"]
     if tokenizer is None:

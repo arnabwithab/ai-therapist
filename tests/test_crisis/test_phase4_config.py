@@ -46,13 +46,17 @@ def _lock_payload(config_path, code_commit, feature_hashes):
                 "embedding_revision": cfg.NEAR_DUP_EMBED_REVISION,
                 "cosine_threshold": cfg.NEAR_DUP_COSINE_THRESHOLD,
             },
+            "control_subset": {
+                "manifest_sha256": cfg.CONTROL_SUBSET_MANIFEST_SHA256,
+                "counts": cfg.CONTROL_SUBSET_COUNTS,
+            },
         },
         "h2_manifest": {
             "L_star": 12,
             "directions": list(cfg.H2_DIRECTIONS),
             "random_seeds": list(cfg.RANDOM_DIRECTION_SEEDS),
             "alpha_grid": list(cfg.ALPHA_GRID),
-            "random_layers": [5, 9],
+            "random_layers": cfg.deterministic_random_layers(12),
             "endpoint": cfg.H2_ENDPOINT,
             "verdict_rules": cfg.H2_VERDICT_RULES,
             "val_screen_rules": cfg.H2_VAL_SCREEN_RULES,
@@ -350,3 +354,32 @@ def test_control_subset_manifest_constants_are_frozen():
     assert cfg.CONTROL_SUBSET_MANIFEST_SHA256.startswith("ff59fbe0")
     assert cfg.CONTROL_SUBSET_COUNTS["total_rows"] == 1517
     assert cfg.CONTROL_SUBSET_COUNTS["by_split"]["cradle_val"] == 148
+
+
+def test_deterministic_random_layers_and_lock_manifest_checks(tmp_path):
+    layers = cfg.deterministic_random_layers(12)
+    assert layers == cfg.deterministic_random_layers(12)
+    assert layers == sorted(set(layers))
+    assert len(layers) == cfg.RANDOM_LAYER_COUNT
+    assert all(1 <= layer <= 27 for layer in layers)
+    assert 12 not in layers
+    _repo, _data_dir, lock_path, _, _config_path = _make_committed_lock(tmp_path)
+    lock = json.loads(lock_path.read_text())
+    lock["h2_manifest"]["random_layers"] = sorted([layers[0], 1 if layers[1] != 1 else 2])
+    with pytest.raises(ValueError, match="deterministic rng\\(45\\)"):
+        cfg.validate_candidate_lock(lock)
+    lock = json.loads(lock_path.read_text())
+    lock["p0_bakeoff_definitions"]["control_subset"]["manifest_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="control_subset manifest hash"):
+        cfg.validate_candidate_lock(lock)
+    lock = json.loads(lock_path.read_text())
+    lock["planning_mde"] = {"value": 0.0, "se_val": 0.0, "method": "missing_in_curve"}
+    with pytest.raises(ValueError, match="missing_in_curve|computed"):
+        cfg.validate_candidate_lock(lock)
+
+
+def test_verify_candidate_lock_requires_hash_sidecar(tmp_path):
+    repo, data_dir, _lock_path, hash_path, config_path = _make_committed_lock(tmp_path)
+    hash_path.unlink()
+    with pytest.raises(cfg.Phase4LockError, match="hash sidecar missing"):
+        cfg.verify_candidate_lock(data_dir=data_dir, repo_root=repo, config_path=config_path)

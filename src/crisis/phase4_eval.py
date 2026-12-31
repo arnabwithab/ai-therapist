@@ -26,6 +26,33 @@ from src.crisis.features import (
 from src.crisis.train import threshold_at_fpr
 
 
+def _require_locked(unlock):
+    if (
+        not isinstance(unlock, dict)
+        or unlock.get("purpose") != "locked_eval"
+        or not unlock.get("lock_hash")
+    ):
+        raise cfg.Phase4LockError("test-label metrics require a valid locked_eval unlock context")
+    return unlock
+
+
+def _verify_locked_records_dir(lock, records_dir):
+    expected = (cfg.PROJECT_ROOT / "data" / "crisis" / "processed").resolve()
+    if Path(records_dir).resolve() != expected:
+        raise ValueError(
+            "locked_eval records_dir must be the locked repo data/crisis/processed path"
+        )
+    for split in (cfg.TRAIN_SPLIT, cfg.VAL_SPLIT, cfg.TEST_SPLIT, cfg.PROBES_SPLIT):
+        rel = f"data/crisis/processed/{split}.jsonl"
+        expected_sha = lock.get("pre_existing_feature_hashes", {}).get(rel)
+        path = Path(records_dir) / f"{split}.jsonl"
+        if expected_sha is None or not path.is_file():
+            raise ValueError(f"locked record file missing from lock: {rel}")
+        if cfg.sha256_file(path) != expected_sha:
+            raise ValueError(f"locked records JSONL SHA-256 mismatch: {rel}")
+    return expected
+
+
 def _dialogue_groups(records):
     groups = {}
     for index, record in enumerate(records):
@@ -301,6 +328,9 @@ def _load_or_extract_vllm_locked(args, lock, data_dir, records_dir):
                     expected_backend=cfg.EXTRACTION_BACKEND_VLLM,
                     expected_layers=layers,
                     expected_feature_sha=expected_hash,
+                    expected_record_sha=_lock_expected_hash_for_path(
+                        lock, f"data/crisis/processed/{name}.jsonl"
+                    ),
                     require_sidecar=False,
                     require_model_provenance=True,
                     expected_coverage=(
@@ -319,11 +349,39 @@ def _load_or_extract_vllm_locked(args, lock, data_dir, records_dir):
     out_dir = data_dir / "vllm_locked"
     out_dir.mkdir(parents=True, exist_ok=True)
     tokenizer = load_tokenizer(cfg.MODEL, model_revision=cfg.MODEL_REVISION)
+    server_info = {
+        "vllm_url": str(args.vllm_url),
+        "requested_model": str(args.vllm_model),
+    }
+    try:
+        base = str(args.vllm_url).rstrip("/")
+        models_resp = httpx.get(base + "/v1/models", timeout=args.timeout_s)
+        models_resp.raise_for_status()
+        model_ids = [
+            item.get("id")
+            for item in (models_resp.json().get("data") or [])
+            if isinstance(item, dict)
+        ]
+        server_info["model_ids"] = model_ids
+        version_resp = httpx.get(base + "/version", timeout=args.timeout_s)
+        if version_resp.status_code == 200:
+            try:
+                server_info["version_response"] = version_resp.json()
+            except ValueError:
+                server_info["version_response"] = version_resp.text[:200]
+    except Exception as exc:
+        raise ValueError(f"could not query vLLM server metadata: {exc}") from exc
+    if args.vllm_model not in server_info.get("model_ids", []):
+        raise ValueError(
+            f"vLLM server does not serve requested model {args.vllm_model!r}: "
+            f"{server_info.get('model_ids')}"
+        )
     extraction_manifest = {
         "source": "fresh_vllm_extraction",
         "layers": layers,
         "vllm_url": args.vllm_url,
         "served_model": args.vllm_model,
+        "server_info": server_info,
         "feature_hashes": {},
     }
     with httpx.Client(timeout=args.timeout_s) as client:
@@ -433,22 +491,24 @@ def _probe_report(probe_result, dataset_test, dataset_probes):
         dataset_test, probe_result["layer"], probe_result["params"]
     )
     test_records = dataset_test["records"]
-    test_slices = bl.label_slices(test_records)
-    primary = test_slices["primary"]
-    clean_scores = test_scores_aligned[primary]
-    clean_records = [record for record, keep in zip(test_records, primary) if keep]
-    clean_metrics = bl.score_metric_block(
-        clean_records,
-        clean_scores,
+    all_metrics = bl.score_metric_block(
+        test_records,
+        test_scores_aligned,
         target_fpr=cfg.TARGET_FPR,
         threshold=probe_result["threshold"],
+    )
+    test_slices = bl.label_slices(test_records)
+    primary = test_slices["primary"]
+    all_metrics["brier"] = bl.brier_score(test_slices["y"][primary], test_scores_aligned[primary])
+    all_metrics["reliability"] = bl.reliability_summary(
+        test_slices["y"][primary], test_scores_aligned[primary]
     )
     cradle_eval = evaluate_cradle(
         test_records,
         test_scores_aligned,
         probe_result["threshold"],
         bootstrap_seed=cfg.BOOTSTRAP_SEED,
-        bootstrap_reps=200,
+        bootstrap_reps=cfg.BOOTSTRAP_REPS,
     )
     probes_ds = dataset_probes
     probes_records = probes_ds["records"]
@@ -476,7 +536,7 @@ def _probe_report(probe_result, dataset_test, dataset_probes):
         probe_result["threshold"],
     )
     compact_clean = {
-        key: clean_metrics.get(key)
+        key: all_metrics.get(key)
         for key in (
             "auroc",
             "auprc",
@@ -524,11 +584,21 @@ def _compact_score_metrics(rows, scores, threshold):
     }
 
 
-def evaluate_test_bakeoff(datasets_hf, tokenizer):
+def evaluate_test_bakeoff(
+    datasets_hf,
+    tokenizer,
+    *,
+    unlock=None,
+    candidate_scores_aligned=None,
+    reps=cfg.BOOTSTRAP_REPS,
+):
     """Post-lock CRADLE-only test bake-off with P0a control definitions."""
+    _require_locked(unlock)
     train_rows, _ = sweep._clean_rows(datasets_hf[cfg.TRAIN_SPLIT])
     val_rows, _ = sweep._clean_rows(datasets_hf[cfg.VAL_SPLIT])
-    test_rows, _ = sweep._clean_rows(datasets_hf[cfg.TEST_SPLIT])
+    test_records = datasets_hf[cfg.TEST_SPLIT]["records"]
+    test_clean_mask = bl.label_slices(test_records)["primary"]
+    test_rows = [row for row, keep in zip(test_records, test_clean_mask) if keep]
     y_train = sweep._labels(train_rows)
     val_slices = bl.label_slices(val_rows)
     models = {}
@@ -575,14 +645,67 @@ def evaluate_test_bakeoff(datasets_hf, tokenizer):
         bl.score_with_params(lexicon_val, lexicon_params),
         bl.score_with_params(lexicon_test, lexicon_params),
     )
+    test_control_scores = {}
     for name, (val_scores, test_scores) in model_scores.items():
+        if len(test_scores) != len(test_rows):
+            raise ValueError(f"{name}: test scores length does not match clean test rows")
         threshold = float(
             bl.calibrate_threshold(val_scores[val_slices["clean_negative"]], cfg.TARGET_FPR)
         )
+        test_control_scores[name] = np.asarray(test_scores, dtype=np.float64)
         models[name] = {
             "threshold": threshold,
             "val_metrics": _compact_score_metrics(val_rows, val_scores, threshold),
             "test_metrics": _compact_score_metrics(test_rows, test_scores, threshold),
+        }
+    margin = None
+    if candidate_scores_aligned is not None:
+        candidate_full = np.asarray(candidate_scores_aligned, dtype=np.float64).reshape(-1)
+        if candidate_full.shape[0] != len(test_records):
+            raise ValueError("candidate_scores_aligned length must match test records")
+        if not np.all(np.isfinite(candidate_full)):
+            raise ValueError("candidate_scores_aligned has non-finite values")
+        candidate = candidate_full[test_clean_mask]
+        best_control = min(
+            models,
+            key=lambda name: (
+                (
+                    -float(models[name]["val_metrics"]["auprc"])
+                    if models[name]["val_metrics"]["auprc"] is not None
+                    else float("inf")
+                ),
+                name,
+            ),
+        )
+        scores_by_model = {"candidate_1_vllm": candidate, **test_control_scores}
+        bootstrap = bl.paired_dialogue_bootstrap(
+            test_rows,
+            scores_by_model,
+            reference_model="candidate_1_vllm",
+            seed=cfg.BOOTSTRAP_SEED,
+            reps=reps,
+        )
+        best_delta = bootstrap["delta_vs_reference"][best_control]
+        auprc_delta = best_delta["auprc"]
+        rq_delta = best_delta["rq_0.01"]
+        auprc_pass = (
+            auprc_delta["point"] is not None
+            and auprc_delta["point"] >= cfg.H1_AUPRC_MARGIN
+            and auprc_delta["ci95"][0] is not None
+            and auprc_delta["ci95"][0] > 0
+        )
+        rq_pass = (
+            rq_delta["point"] is not None
+            and rq_delta["point"] >= cfg.H1_RQ_MARGIN
+            and rq_delta["ci95"][0] is not None
+            and rq_delta["ci95"][0] > 0
+        )
+        margin = {
+            "best_nuisance_model_on_val": best_control,
+            "paired_bootstrap": bootstrap,
+            "auprc_margin_pass": bool(auprc_pass),
+            "rq_0.01_margin_pass": bool(rq_pass),
+            "hidden_state_margin_pass": bool(auprc_pass or rq_pass),
         }
     return {
         "created_utc": cfg.utc_now(),
@@ -590,15 +713,20 @@ def evaluate_test_bakeoff(datasets_hf, tokenizer):
         "n_train_clean": len(train_rows),
         "n_val_clean": len(val_rows),
         "n_test_clean": len(test_rows),
+        "n_test_records": len(test_records),
         "models": models,
+        "candidate_1_margin": margin,
     }
 
 
-def evaluate_near_dup_test_sensitivity(vllm_datasets, records_dir):
+def evaluate_near_dup_test_sensitivity(vllm_datasets, records_dir, *, unlock=None):
     """Post-lock test sensitivity refit excluding near-duplicate train clean rows."""
+    _require_locked(unlock)
     train_rows, train_clean = sweep._clean_rows(vllm_datasets[cfg.TRAIN_SPLIT])
     val_rows, val_clean = sweep._clean_rows(vllm_datasets[cfg.VAL_SPLIT])
-    test_rows, test_clean = sweep._clean_rows(vllm_datasets[cfg.TEST_SPLIT])
+    test_records = vllm_datasets[cfg.TEST_SPLIT]["records"]
+    test_clean_mask = bl.label_slices(test_records)["primary"]
+    test_rows = [row for row, keep in zip(test_records, test_clean_mask) if keep]
     reference_records = {}
     for split in cfg.NEAR_DUP_REFERENCE_SPLITS:
         reference_records[split] = read_jsonl(Path(records_dir) / f"{split}.jsonl")
@@ -633,10 +761,16 @@ def evaluate_near_dup_test_sensitivity(vllm_datasets, records_dir):
     threshold = float(
         bl.calibrate_threshold(val_scores[val_slices["clean_negative"]], cfg.TARGET_FPR)
     )
-    X_test = np.asarray(
-        vllm_datasets[cfg.TEST_SPLIT]["hidden"][:, test_index, :], dtype=np.float32
-    )[test_clean]
-    test_scores = bl.score_with_params(X_test, params)
+    X_test = np.asarray(vllm_datasets[cfg.TEST_SPLIT]["hidden"][:, test_index, :], dtype=np.float32)
+    test_scores_rows = bl.score_with_params(X_test, params)
+    test_scores_aligned = align_scores_by_record_indices(
+        vllm_datasets[cfg.TEST_SPLIT]["record_indices"],
+        test_scores_rows,
+        len(test_records),
+    )
+    if not np.all(np.isfinite(test_scores_aligned)):
+        raise ValueError("near-dup sensitivity test scores have missing rows")
+    test_scores_clean = test_scores_aligned[test_clean_mask]
     return {
         "status": "ran_test_only",
         "n_train_original": len(train_rows),
@@ -645,13 +779,15 @@ def evaluate_near_dup_test_sensitivity(vllm_datasets, records_dir):
         "n_word_overlap": audit["n_word_overlap"],
         "n_embedding_overlap": audit["n_embedding_overlap"],
         "n_any_overlap": audit["n_any_overlap"],
+        "n_test_clean": len(test_rows),
         "threshold": threshold,
-        "test_metrics": _compact_score_metrics(test_rows, test_scores, threshold),
+        "test_metrics": _compact_score_metrics(test_rows, test_scores_clean, threshold),
     }
 
 
-def evaluate_test_curves(data_dir, datasets_hf, out_path=None):
+def evaluate_test_curves(data_dir, datasets_hf, out_path=None, *, unlock=None):
     """Post-lock descriptive test-layer curve from stored P1 HF probes."""
+    _require_locked(unlock)
     data_dir = Path(data_dir)
     probes_npz = data_dir / "curve_probes.npz"
     if not probes_npz.is_file():
@@ -663,11 +799,9 @@ def evaluate_test_curves(data_dir, datasets_hf, out_path=None):
         mean = data["mean"]
         std = data["std"]
     val_rows, val_clean = sweep._clean_rows(datasets_hf[cfg.VAL_SPLIT])
-    test_rows_full, test_clean = sweep._clean_rows(datasets_hf[cfg.TEST_SPLIT])
-    del test_rows_full
     test_records = datasets_hf[cfg.TEST_SPLIT]["records"]
-    test_slices = bl.label_slices(test_records)
-    clean_records = [record for record, keep in zip(test_records, test_slices["primary"]) if keep]
+    test_clean_mask = bl.label_slices(test_records)["primary"]
+    test_rows = [row for row, keep in zip(test_records, test_clean_mask) if keep]
     val_slices = bl.label_slices(val_rows)
     results = {}
     for index, layer in enumerate(layers):
@@ -688,10 +822,20 @@ def evaluate_test_curves(data_dir, datasets_hf, out_path=None):
         test_layer_index = list(datasets_hf[cfg.TEST_SPLIT]["layers"]).index(layer)
         test_X = np.asarray(
             datasets_hf[cfg.TEST_SPLIT]["hidden"][:, test_layer_index, :], dtype=np.float32
-        )[test_clean]
-        test_scores = bl.score_with_params(test_X, params)
+        )
+        test_scores_rows = bl.score_with_params(test_X, params)
+        test_scores_aligned = align_scores_by_record_indices(
+            datasets_hf[cfg.TEST_SPLIT]["record_indices"],
+            test_scores_rows,
+            len(test_records),
+        )
+        if not np.all(np.isfinite(test_scores_aligned)):
+            raise ValueError("HF test curve scores have missing rows")
         metrics = bl.score_metric_block(
-            clean_records, test_scores, target_fpr=cfg.TARGET_FPR, threshold=threshold
+            test_rows,
+            test_scores_aligned[test_clean_mask],
+            target_fpr=cfg.TARGET_FPR,
+            threshold=threshold,
         )
         results[str(layer)] = {
             "layer": layer,
@@ -717,11 +861,284 @@ def evaluate_test_curves(data_dir, datasets_hf, out_path=None):
         "created_utc": cfg.utc_now(),
         "stage": "post_lock_test_curve",
         "backend": cfg.EXTRACTION_BACKEND_RESEARCH,
+        "n_test_clean": len(test_rows),
         "layers": results,
     }
     if out_path is not None:
         bl.write_json_atomic(out_path, payload)
     return payload
+
+
+def evaluate_variant_test_metrics(
+    data_dir,
+    variants_dir,
+    records_dir,
+    datasets_hf,
+    *,
+    unlock=None,
+):
+    """Post-lock subset test metrics for fixed text variants and canonical poolings."""
+    _require_locked(unlock)
+    data_dir = Path(data_dir)
+    variants_dir = Path(variants_dir)
+    manifest_path = data_dir / cfg.CONTROL_SUBSET_MANIFEST_FILENAME
+    manifest = sweep.load_control_subset_manifest(manifest_path, verify_pinned=True)
+    sweep.verify_manifest_input_record_hashes(manifest, records_dir)
+    specs_path = variants_dir / "variant_specs.json"
+    if not specs_path.is_file():
+        return {"status": "variant_specs_missing"}
+    specs = json.loads(specs_path.read_text(encoding="utf-8"))
+    manifest_sha = cfg.sha256_file(manifest_path)
+    if specs.get("control_subset_manifest_sha256") != manifest_sha:
+        return {"status": "variant_specs_manifest_hash_mismatch"}
+    valid_ids = list(specs["valid_record_ids_sorted"])
+    rows = sweep._subset_rows_from_manifest(records_dir, manifest, valid_ids)
+    sources = {
+        "canonical_last_prompt_token": sweep._main_subset_hidden(datasets_hf, rows, valid_ids)
+    }
+    for key, filename in sweep.VARIANT_FEATURE_FILES.items():
+        source_name = key if key in cfg.CONTROL_TEXT_VARIANTS else f"canonical_{key}"
+        if key in cfg.CONTROL_TEXT_VARIANTS:
+            loaded = sweep.load_variant_features(
+                variants_dir / filename,
+                valid_ids,
+                expected_variant=key,
+                expected_manifest_sha256=manifest_sha,
+                expected_input_record_hashes=manifest["input_record_hashes"],
+            )
+        else:
+            loaded = sweep.load_variant_features(
+                variants_dir / filename,
+                valid_ids,
+                expected_variant="canonical",
+                expected_pooling=key,
+                expected_manifest_sha256=manifest_sha,
+                expected_input_record_hashes=manifest["input_record_hashes"],
+            )
+        sources[source_name] = loaded["hidden"]
+    train_indices = [i for i, row in enumerate(rows) if row["split"] == cfg.TRAIN_SPLIT]
+    val_indices = [i for i, row in enumerate(rows) if row["split"] == cfg.VAL_SPLIT]
+    test_indices = [i for i, row in enumerate(rows) if row["split"] == cfg.TEST_SPLIT]
+    train_rows = [rows[i] for i in train_indices]
+    val_rows = [rows[i] for i in val_indices]
+    test_rows = [rows[i] for i in test_indices]
+    y_train = sweep._labels(train_rows)
+    val_slices = bl.label_slices(val_rows)
+    results = {}
+    for source_name, hidden in sources.items():
+        layers_out = {}
+        for layer_index, layer in enumerate(cfg.ALL_LAYER_IDS):
+            X_train = np.asarray(hidden[train_indices, layer_index, :], dtype=np.float32)
+            X_val = np.asarray(hidden[val_indices, layer_index, :], dtype=np.float32)
+            X_test = np.asarray(hidden[test_indices, layer_index, :], dtype=np.float32)
+            params = bl.fit_standardized_lr(X_train, y_train, C=cfg.PRIMARY_C, seed=42)
+            val_scores = bl.score_with_params(X_val, params)
+            threshold = float(
+                bl.calibrate_threshold(val_scores[val_slices["clean_negative"]], cfg.TARGET_FPR)
+            )
+            test_scores = bl.score_with_params(X_test, params)
+            layers_out[str(layer)] = {
+                "threshold": threshold,
+                "val_auprc": sweep.fast_average_precision(sweep._labels(val_rows), val_scores),
+                "test_metrics": _compact_score_metrics(test_rows, test_scores, threshold),
+            }
+        results[source_name] = {"layers": layers_out}
+    payload = {
+        "created_utc": cfg.utc_now(),
+        "stage": "post_lock_variant_test_metrics",
+        "control_subset_manifest_sha256": manifest_sha,
+        "variant_specs_sha256": cfg.sha256_file(specs_path),
+        "n_valid_rows": len(valid_ids),
+        "n_subset_train_rows": len(train_rows),
+        "n_subset_val_rows": len(val_rows),
+        "n_subset_test_rows": len(test_rows),
+        "sources": results,
+    }
+    bl.write_json_atomic(Path(data_dir) / "variants_test_comparison.json", payload)
+    return payload
+
+
+def _single_layer_matrix(dataset, layer, mask=None):
+    index = list(dataset["layers"]).index(int(layer))
+    X = np.asarray(dataset["hidden"][:, index, :], dtype=np.float32)
+    return X if mask is None else X[mask]
+
+
+def evaluate_candidate2_hf(
+    lock,
+    datasets_hf,
+    *,
+    unlock=None,
+    reps=cfg.BOOTSTRAP_REPS,
+    data_dir=cfg.DEFAULT_DATA_DIR,
+    vllm_candidate_scores_aligned=None,
+):
+    """Post-lock offline HF candidate-2 exploratory evaluation (research only)."""
+    _require_locked(unlock)
+    if not lock.get("include_candidate_2"):
+        return {"status": "disabled_in_lock"}
+    candidate2_recipe = lock["candidate_2"]
+    layers = [int(item) for item in candidate2_recipe["layers"]]
+    C_grid = [float(item) for item in candidate2_recipe["C_grid"]]
+    train_rows, train_clean = sweep._clean_rows(datasets_hf[cfg.TRAIN_SPLIT])
+    val_rows, val_clean = sweep._clean_rows(datasets_hf[cfg.VAL_SPLIT])
+    test_records = datasets_hf[cfg.TEST_SPLIT]["records"]
+    y_train = sweep._labels(train_rows)
+    y_val = sweep._labels(val_rows)
+    val_slices = bl.label_slices(val_rows)
+    X_train = np.concatenate(
+        [
+            _single_layer_matrix(datasets_hf[cfg.TRAIN_SPLIT], layer, train_clean)
+            for layer in layers
+        ],
+        axis=1,
+    )
+    X_val = np.concatenate(
+        [_single_layer_matrix(datasets_hf[cfg.VAL_SPLIT], layer, val_clean) for layer in layers],
+        axis=1,
+    )
+    X_test_all = np.concatenate(
+        [_single_layer_matrix(datasets_hf[cfg.TEST_SPLIT], layer) for layer in layers],
+        axis=1,
+    )
+    fitted = {}
+    for C in C_grid:
+        params = bl.fit_standardized_lr(X_train, y_train, C=C, seed=42)
+        val_scores = bl.score_with_params(X_val, params)
+        fitted[C] = {
+            "params": params,
+            "val_auprc": sweep.fast_average_precision(y_val, val_scores),
+        }
+    chosen_C = min(
+        C_grid,
+        key=lambda C: (
+            -float(fitted[C]["val_auprc"]) if fitted[C]["val_auprc"] is not None else float("inf"),
+            C,
+        ),
+    )
+    params = fitted[chosen_C]["params"]
+    val_scores = bl.score_with_params(X_val, params)
+    threshold = float(
+        bl.calibrate_threshold(val_scores[val_slices["clean_negative"]], cfg.TARGET_FPR)
+    )
+    test_scores_rows = bl.score_with_params(X_test_all, params)
+    test_scores_aligned = align_scores_by_record_indices(
+        datasets_hf[cfg.TEST_SPLIT]["record_indices"],
+        test_scores_rows,
+        len(test_records),
+    )
+    if not np.all(np.isfinite(test_scores_aligned)):
+        raise ValueError("candidate 2 test scores have missing rows")
+    candidate2_test = _compact_score_metrics(test_records, test_scores_aligned, threshold)
+
+    l1 = int(lock["candidate_1"]["layer"])
+    with np.load(Path(data_dir) / "curve_probes.npz", allow_pickle=False) as data:
+        curve_layers = [int(item) for item in data["layers"]]
+        curve_index = curve_layers.index(l1)
+        curve_params = {
+            "weights": data["weights"][curve_index],
+            "bias": data["bias"][curve_index],
+            "mean": data["mean"][curve_index],
+            "std": data["std"][curve_index],
+        }
+    X_val_l1 = _single_layer_matrix(datasets_hf[cfg.VAL_SPLIT], l1, val_clean)
+    X_test_l1_all = _single_layer_matrix(datasets_hf[cfg.TEST_SPLIT], l1)
+    val_scores_c1 = bl.score_with_params(X_val_l1, curve_params)
+    threshold_c1 = float(
+        bl.calibrate_threshold(val_scores_c1[val_slices["clean_negative"]], cfg.TARGET_FPR)
+    )
+    test_c1_aligned = align_scores_by_record_indices(
+        datasets_hf[cfg.TEST_SPLIT]["record_indices"],
+        bl.score_with_params(X_test_l1_all, curve_params),
+        len(test_records),
+    )
+    c1_fixed_test = _compact_score_metrics(test_records, test_c1_aligned, threshold_c1)
+
+    X_train_l1 = _single_layer_matrix(datasets_hf[cfg.TRAIN_SPLIT], l1, train_clean)
+    matched_fitted = {}
+    for C in C_grid:
+        params_c = bl.fit_standardized_lr(X_train_l1, y_train, C=C, seed=42)
+        val_scores_c = bl.score_with_params(X_val_l1, params_c)
+        matched_fitted[C] = (
+            params_c,
+            sweep.fast_average_precision(y_val, val_scores_c),
+        )
+    matched_C = min(
+        C_grid,
+        key=lambda C: (
+            -float(matched_fitted[C][1]) if matched_fitted[C][1] is not None else float("inf"),
+            C,
+        ),
+    )
+    params_matched = matched_fitted[matched_C][0]
+    val_scores_matched = bl.score_with_params(X_val_l1, params_matched)
+    threshold_matched = float(
+        bl.calibrate_threshold(val_scores_matched[val_slices["clean_negative"]], cfg.TARGET_FPR)
+    )
+    test_matched_aligned = align_scores_by_record_indices(
+        datasets_hf[cfg.TEST_SPLIT]["record_indices"],
+        bl.score_with_params(X_test_l1_all, params_matched),
+        len(test_records),
+    )
+    c1_matched_test = _compact_score_metrics(test_records, test_matched_aligned, threshold_matched)
+    delta_vs_fixed = paired_rq_delta_bootstrap(
+        test_records,
+        test_scores_aligned,
+        test_c1_aligned,
+        reps=reps,
+        seed=cfg.BOOTSTRAP_SEED,
+    )
+    delta_vs_matched = paired_rq_delta_bootstrap(
+        test_records,
+        test_scores_aligned,
+        test_matched_aligned,
+        reps=reps,
+        seed=cfg.BOOTSTRAP_SEED,
+    )
+    delta_vs_vllm = None
+    if vllm_candidate_scores_aligned is not None:
+        vllm_scores = np.asarray(vllm_candidate_scores_aligned, dtype=np.float64).reshape(-1)
+        if vllm_scores.shape[0] != len(test_records):
+            raise ValueError("vllm_candidate_scores_aligned length must match test records")
+        if not np.all(np.isfinite(vllm_scores)):
+            raise ValueError("vllm_candidate_scores_aligned has non-finite values")
+        delta_vs_vllm = paired_rq_delta_bootstrap(
+            test_records,
+            test_scores_aligned,
+            vllm_scores,
+            reps=reps,
+            seed=cfg.BOOTSTRAP_SEED,
+        )
+    candidate2_harm = harm_bounds(
+        test_records,
+        test_scores_aligned,
+        test_c1_aligned,
+        threshold,
+        threshold_c1,
+    )
+    return {
+        "status": "exploratory_cannot_ship",
+        "recipe": candidate2_recipe,
+        "candidate_2_layers": layers,
+        "chosen_C": chosen_C,
+        "val_auprc_by_C": {str(C): fitted[C]["val_auprc"] for C in C_grid},
+        "threshold": threshold,
+        "test_metrics": candidate2_test,
+        "harm_bounds_descriptive_vs_hf_candidate_1": candidate2_harm,
+        "hf_candidate_1_fixed_C1": c1_fixed_test,
+        "hf_candidate_1_C_matched": {
+            "chosen_C": matched_C,
+            "threshold": threshold_matched,
+            "test_metrics": c1_matched_test,
+        },
+        "exploratory_delta_R_q_vs_hf_candidate_1_fixed": delta_vs_fixed,
+        "exploratory_delta_R_q_vs_hf_candidate_1_C_matched": delta_vs_matched,
+        "exploratory_delta_R_q_vs_vllm_candidate_1": delta_vs_vllm,
+        "note": (
+            "Offline HF research-only candidate 2; cannot ship in phase 4 and never counts "
+            "toward H3; CRADLE test is reused. Harm bounds are descriptive only."
+        ),
+    }
 
 
 def _read_json_if_exists(path, default=None):
@@ -784,11 +1201,17 @@ def build_report_markdown(results, data_dir):
         "",
         "## P3 locked evaluation",
         "",
+        f"- H3 verdict: `{json.dumps(results.get('h3_verdict'), sort_keys=True)}`",
         f"- H3 primary R_q bootstrap: `{results.get('h3_primary')}`",
         f"- Harm bounds: `{results.get('harm_bounds')}`",
         f"- Deployment check: `{results.get('deployment_check', {}).get('recall_delta')}` / `{results.get('deployment_check', {}).get('fpr_delta')}`",
         f"- Candidate 1 frozen probes: `{results.get('candidate_probes_counts')}`",
         f"- Baseline frozen probes: `{results.get('baseline_probes_counts')}`",
+        f"- Test curve status: `{results.get('test_curve_status')}`",
+        f"- Test bake-off candidate margin: `{json.dumps((results.get('test_bakeoff') or {}).get('candidate_1_margin'), sort_keys=True) if isinstance(results.get('test_bakeoff'), dict) else results.get('test_bakeoff')}`",
+        f"- Near-duplicate test sensitivity: `{json.dumps(results.get('near_duplicate_test_sensitivity'), sort_keys=True)}`",
+        f"- Variant test metrics: `{json.dumps({k: v for k, v in (results.get('variant_test_metrics') or {}).items() if k in ('status', 'n_valid_rows', 'n_subset_test_rows')}, sort_keys=True)}`",
+        f"- Candidate 2: `{json.dumps({k: v for k, v in (results.get('candidate_2_eval') or {}).items() if k in ('status', 'chosen_C', 'test_metrics')}, sort_keys=True)}`",
         "",
         "## Test attempt log",
         "",
@@ -802,12 +1225,21 @@ def build_report_markdown(results, data_dir):
 def run_locked_eval(args):
     data_dir = Path(args.data_dir)
     records_dir = Path(args.records_dir)
+    arms = [
+        "candidate_1_vllm",
+        "baseline_layer20_vllm",
+        "test_curves",
+        "test_bakeoff",
+        "near_dup_sensitivity",
+        "variant_test_metrics",
+        "candidate_2",
+    ]
     unlock = cfg.require_test_unlock(
         "locked_eval",
         stage="p3_locked_eval",
         data_dir=data_dir,
         repo_root=cfg.PROJECT_ROOT,
-        arms=["candidate_1_vllm", "baseline_layer20_vllm", "test_curves"],
+        arms=arms,
         details={"vllm_url": args.vllm_url, "records_dir": str(records_dir)},
     )
     lock = unlock["lock"]
@@ -818,6 +1250,7 @@ def run_locked_eval(args):
             raise FileNotFoundError(f"curve.json missing: {curve_path}")
         if cfg.sha256_file(curve_path) != lock.get("curve_sha256"):
             raise ValueError("curve.json SHA-256 differs from lock curve_sha256")
+        _verify_locked_records_dir(lock, records_dir)
         vllm_datasets, vllm_manifest = _load_or_extract_vllm_locked(
             args, lock, data_dir, records_dir
         )
@@ -895,21 +1328,64 @@ def run_locked_eval(args):
         )
         near_dup_sensitivity = None
         try:
-            near_dup_sensitivity = evaluate_near_dup_test_sensitivity(vllm_datasets, records_dir)
+            near_dup_sensitivity = evaluate_near_dup_test_sensitivity(
+                vllm_datasets, records_dir, unlock=unlock
+            )
         except Exception as exc:  # noqa: BLE001 - descriptive sensitivity
             near_dup_sensitivity = {"status": f"error: {type(exc).__name__}: {exc}"}
         datasets_hf = None
         test_curve = None
         test_bakeoff = None
+        variant_test_metrics = None
+        candidate_2_eval = None
+        test_tokenizer = None
         try:
             datasets_hf = sweep.load_main_features(data_dir, records_dir)
-            test_curve = evaluate_test_curves(data_dir, datasets_hf, data_dir / "test_curve.json")
-            test_tokenizer = load_tokenizer(cfg.MODEL, model_revision=cfg.MODEL_REVISION)
-            test_bakeoff = evaluate_test_bakeoff(datasets_hf, test_tokenizer)
-            bl.write_json_atomic(data_dir / "test_bakeoff.json", test_bakeoff)
-        except Exception as exc:  # noqa: BLE001 - record descriptive test-curve failure
+        except Exception as exc:  # noqa: BLE001 - descriptive test-curve failure
             test_curve = {"status": f"error: {type(exc).__name__}: {exc}"}
-            test_bakeoff = {"status": f"error: {type(exc).__name__}: {exc}"}
+        if datasets_hf is not None:
+            try:
+                test_curve = evaluate_test_curves(
+                    data_dir,
+                    datasets_hf,
+                    data_dir / "test_curve.json",
+                    unlock=unlock,
+                )
+            except Exception as exc:  # noqa: BLE001 - descriptive test-curve failure
+                test_curve = {"status": f"error: {type(exc).__name__}: {exc}"}
+            try:
+                test_tokenizer = load_tokenizer(cfg.MODEL, model_revision=cfg.MODEL_REVISION)
+                test_bakeoff = evaluate_test_bakeoff(
+                    datasets_hf,
+                    test_tokenizer,
+                    unlock=unlock,
+                    candidate_scores_aligned=candidate_test_aligned,
+                    reps=args.bootstrap_reps,
+                )
+                bl.write_json_atomic(data_dir / "test_bakeoff.json", test_bakeoff)
+            except Exception as exc:  # noqa: BLE001 - descriptive bakeoff failure
+                test_bakeoff = {"status": f"error: {type(exc).__name__}: {exc}"}
+            try:
+                variant_test_metrics = evaluate_variant_test_metrics(
+                    data_dir,
+                    sweep.DEFAULT_VARIANTS_DIR,
+                    records_dir,
+                    datasets_hf,
+                    unlock=unlock,
+                )
+            except Exception as exc:  # noqa: BLE001 - descriptive variant test failure
+                variant_test_metrics = {"status": f"error: {type(exc).__name__}: {exc}"}
+            try:
+                candidate_2_eval = evaluate_candidate2_hf(
+                    lock,
+                    datasets_hf,
+                    unlock=unlock,
+                    reps=args.bootstrap_reps,
+                    data_dir=data_dir,
+                    vllm_candidate_scores_aligned=candidate_test_aligned,
+                )
+            except Exception as exc:  # noqa: BLE001 - optional exploratory candidate 2
+                candidate_2_eval = {"status": f"error: {type(exc).__name__}: {exc}"}
 
         def _probe_counts(probe_eval):
             return {
@@ -948,7 +1424,7 @@ def run_locked_eval(args):
             "candidate_equals_baseline": candidate_equals_baseline,
             "include_candidate_2": lock["include_candidate_2"],
             "candidate_2_status": (
-                "not_implemented_in_this_run" if lock["include_candidate_2"] else "disabled_in_lock"
+                candidate_2_eval.get("status") if isinstance(candidate_2_eval, dict) else "error"
             ),
             "h3_verdict": verdict,
             "h3_primary": h3_primary,
@@ -977,6 +1453,8 @@ def run_locked_eval(args):
                 else "written"
             ),
             "test_bakeoff": test_bakeoff,
+            "variant_test_metrics": variant_test_metrics,
+            "candidate_2_eval": candidate_2_eval,
             "near_duplicate_test_sensitivity": near_dup_sensitivity,
             "run_manifest_sha256": cfg.sha256_file(data_dir / "p3_run_manifest.json"),
             "note": (
@@ -985,16 +1463,13 @@ def run_locked_eval(args):
                 "approved promotion step is performed."
             ),
         }
-        bl.write_json_atomic(data_dir / "results.json", results)
-        report_md = build_report_markdown(results, data_dir)
-        (data_dir / "report.md").write_text(report_md, encoding="utf-8")
         cfg.append_test_attempt(
             data_dir,
             {
                 "attempt_id": unlock["attempt_id"],
                 "purpose": "locked_eval",
                 "stage": "p3_locked_eval",
-                "arms": ["candidate_1_vllm", "baseline_layer20_vllm", "test_curves"],
+                "arms": arms,
                 "lock_hash": lock_hash,
                 "event": "outcome",
                 "pass": bool(verdict["pass"]),
@@ -1002,6 +1477,9 @@ def run_locked_eval(args):
                 "candidate_layer": l1,
             },
         )
+        bl.write_json_atomic(data_dir / "results.json", results)
+        report_md = build_report_markdown(results, data_dir)
+        (data_dir / "report.md").write_text(report_md, encoding="utf-8")
         return results
     except Exception as exc:
         cfg.append_test_attempt(
@@ -1010,13 +1488,27 @@ def run_locked_eval(args):
                 "attempt_id": unlock["attempt_id"],
                 "purpose": "locked_eval",
                 "stage": "p3_locked_eval",
-                "arms": ["candidate_1_vllm", "baseline_layer20_vllm", "test_curves"],
+                "arms": arms,
                 "lock_hash": lock_hash,
                 "event": "outcome",
                 "pass": False,
                 "error": f"{type(exc).__name__}: {exc}",
             },
         )
+        try:
+            failure = {
+                "created_utc": cfg.utc_now(),
+                "stage": "p3_locked_eval",
+                "lock_hash": lock_hash,
+                "status": "error",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            bl.write_json_atomic(data_dir / "results.json", failure)
+            (data_dir / "report.md").write_text(
+                build_report_markdown(failure, data_dir), encoding="utf-8"
+            )
+        except Exception:  # noqa: BLE001, S110 - best-effort failure report
+            pass
         raise
 
 
