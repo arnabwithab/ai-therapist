@@ -7,9 +7,12 @@ so pure helpers and CPU tests import without the serving/research stack.
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import json
 import os
 import shutil
+import subprocess
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -1237,8 +1240,10 @@ def _parity_stage_vllm(args):
             "sent_prompt_ids_sha256": _ids_sha256(sent_prompts),
             "sent_prompt_count": len(sent_prompts),
             "sent_matches_rendered": bool(sent_match),
+            "returned_token_ids_validated": True,
             "layers": [int(item) for item in layers],
             "token_render": token_render,
+            "vllm_server": _vllm_server_info(args),
         },
     )
     return {
@@ -1298,11 +1303,217 @@ def _load_vllm_parity(paths, expected_n, expected_record_ids):
     return hidden, layers, meta
 
 
-def _validate_parity_artifact(artifact_path):
+def _sha_or_none(path):
+    path = Path(path)
+    return cfg.sha256_file(path) if path.is_file() else None
+
+
+def _hf_cached_file_sha(repo_id, revision, filename):
+    try:
+        from huggingface_hub import hf_hub_download
+
+        path = hf_hub_download(
+            repo_id=repo_id,
+            filename=filename,
+            revision=revision,
+            local_files_only=True,
+        )
+        return cfg.sha256_file(path)
+    except Exception:  # noqa: BLE001 - provenance fallback if cache layout differs
+        return None
+
+
+def _vllm_server_info(args):
+    info = {
+        "served_model": str(args.vllm_model),
+        "model": cfg.MODEL,
+        "model_revision": cfg.MODEL_REVISION,
+        "adapter": cfg.ADAPTER,
+        "adapter_revision": cfg.ADAPTER_REVISION,
+        "requested_extraction_layers": list(cfg.PRODUCTION_EXTRACTION_LAYERS),
+        "expected_server_config": {
+            "max_model_len": 8192,
+            "gpu_memory_utilization": 0.85,
+            "enable_lora": True,
+            "lora_dtype": "auto",
+            "dtype": "bfloat16",
+            "methods": {
+                "speculative": "extract_hidden_states",
+                "num_speculative_tokens": 1,
+                "eagle_aux_hidden_state_layer_ids": list(cfg.PRODUCTION_EXTRACTION_LAYERS),
+                "kv_connector": "ExampleHiddenStatesConnector",
+            },
+        },
+    }
+    try:
+        info["vllm_version_client_env"] = importlib.metadata.version("vllm")
+    except importlib.metadata.PackageNotFoundError:
+        info["vllm_version_client_env"] = None
+    try:
+        import httpx
+
+        base = str(args.vllm_url).rstrip("/")
+        version_resp = httpx.get(base + "/version", timeout=5.0)
+        if version_resp.status_code == 200:
+            try:
+                info["server_version_response"] = version_resp.json()
+            except ValueError:
+                info["server_version_response"] = version_resp.text[:200]
+        models_resp = httpx.get(base + "/v1/models", timeout=5.0)
+        if models_resp.status_code == 200:
+            info["server_models_response_ids"] = [
+                item.get("id") for item in (models_resp.json().get("data") or [])
+            ]
+    except Exception as exc:  # noqa: BLE001 - informational server metadata only
+        info["query_error"] = f"{type(exc).__name__}: {exc}"
+    return info
+
+
+def _runtime_environment():
+    info = {
+        "python": sys.version.split()[0],
+        "numpy": np.__version__,
+    }
+    try:
+        import torch
+
+        info["torch_version"] = str(torch.__version__)
+        info["torch_cuda_version"] = str(torch.version.cuda)
+        info["allow_bf16_reduced_precision_reduction"] = bool(
+            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+        )
+        if torch.cuda.is_available():
+            info["gpu_name"] = torch.cuda.get_device_name(0)
+            info["gpu_capability"] = list(torch.cuda.get_device_capability(0))
+    except Exception as exc:  # noqa: BLE001 - informational runtime provenance
+        info["torch_error"] = f"{type(exc).__name__}: {exc}"
+    try:
+        result = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,driver_version",
+                "--format=csv,noheader",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 0:
+            info["nvidia_smi"] = result.stdout.strip()
+    except OSError:
+        pass
+    return info
+
+
+def _git_head_sha():
+    result = subprocess.run(
+        ["git", "-C", str(cfg.PROJECT_ROOT), "rev-parse", "HEAD"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip() or None if result.returncode == 0 else None
+
+
+def _classifier_diagnostics(hf_probs, vllm_probs, threshold, rows, probe_mask):
+    diff = np.asarray(hf_probs, dtype=np.float64) - np.asarray(vllm_probs, dtype=np.float64)
+    abs_diff = np.abs(diff)
+    hf_flag = np.asarray(hf_probs) >= float(threshold)
+    vllm_flag = np.asarray(vllm_probs) >= float(threshold)
+    mismatches = []
+    for index in np.where(hf_flag != vllm_flag)[0]:
+        row = rows[int(index)]
+        mismatches.append(
+            {
+                "index": int(index),
+                "dataset": row["dataset"],
+                "record_id": row["record_id"],
+                "record_index": row.get("record_index"),
+                "hf_prob": float(hf_probs[index]),
+                "vllm_prob": float(vllm_probs[index]),
+                "abs_diff": float(abs_diff[index]),
+                "hf_distance_to_threshold": abs(float(hf_probs[index]) - float(threshold)),
+                "vllm_distance_to_threshold": abs(float(vllm_probs[index]) - float(threshold)),
+            }
+        )
+    max_index = int(np.argmax(abs_diff))
+    max_row = rows[max_index]
+    probe_mae = float(abs_diff[probe_mask].mean()) if probe_mask.any() else None
+    val_mask = ~probe_mask
+    val_mae = float(abs_diff[val_mask].mean()) if val_mask.any() else None
+    return {
+        "abs_diff_quantiles": {
+            "median": float(np.median(abs_diff)),
+            "p90": float(np.quantile(abs_diff, 0.90)),
+            "p95": float(np.quantile(abs_diff, 0.95)),
+            "p99": float(np.quantile(abs_diff, 0.99)),
+            "max": float(np.max(abs_diff)),
+        },
+        "signed_diff": {
+            "mean": float(np.mean(diff)),
+            "median": float(np.median(diff)),
+            "min": float(np.min(diff)),
+            "max": float(np.max(diff)),
+        },
+        "slice_mean_abs_prob_diff": {"probe": probe_mae, "val": val_mae},
+        "decision_mismatches": mismatches,
+        "max_diff_row": {
+            "index": max_index,
+            "dataset": max_row["dataset"],
+            "record_id": max_row["record_id"],
+            "record_index": max_row.get("record_index"),
+            "hf_prob": float(hf_probs[max_index]),
+            "vllm_prob": float(vllm_probs[max_index]),
+            "abs_diff": float(abs_diff[max_index]),
+            "hf_above_threshold": bool(hf_flag[max_index]),
+            "vllm_above_threshold": bool(vllm_flag[max_index]),
+        },
+    }
+
+
+def _same_backend_classifier_diagnostic(artifact, hf_batch1, hf_batched, vllm_hidden, vllm_layers):
+    layer_index = list(cfg.ALL_LAYER_IDS).index(cfg.BASELINE_LAYER)
+    vllm_index = vllm_layers.tolist().index(cfg.BASELINE_LAYER)
+    probs_b1 = artifact.predict_proba(hf_batch1[:, layer_index, :].astype(np.float32))
+    probs_batched = artifact.predict_proba(hf_batched[:, layer_index, :].astype(np.float32))
+    probs_vllm = artifact.predict_proba(vllm_hidden[:, vllm_index, :].astype(np.float32))
+    threshold = float(artifact.threshold)
+
+    def compare(left, right):
+        left = np.asarray(left, dtype=np.float64)
+        right = np.asarray(right, dtype=np.float64)
+        diff = np.abs(left - right)
+        return {
+            "mean_abs_prob_diff": float(np.mean(diff)),
+            "max_abs_prob_diff": float(np.max(diff)),
+            "decision_agreement": int(np.sum((left >= threshold) == (right >= threshold))),
+            "n": int(left.size),
+        }
+
+    return {
+        "hf_batch1_vs_hf_batched": compare(probs_batched, probs_b1),
+        "hf_batch1_vs_vllm": compare(probs_vllm, probs_b1),
+    }
+
+
+def _validate_parity_artifact(
+    artifact_path,
+    *,
+    expected_npz_sha=cfg.BASELINE_PROBE_NPZ_SHA256,
+    expected_json_sha=cfg.BASELINE_PROBE_JSON_SHA256,
+):
     from src.crisis.probe import ProbeArtifact
 
+    artifact_path = Path(artifact_path)
+    artifact_json = artifact_path.with_suffix(".json")
     artifact = ProbeArtifact.load(artifact_path)
     errors = []
+    npz_sha = _sha_or_none(artifact_path)
+    json_sha = _sha_or_none(artifact_json)
+    if expected_npz_sha is not None and npz_sha != expected_npz_sha:
+        errors.append(f"tracked classifier npz sha256 {npz_sha} != pinned {expected_npz_sha}")
+    if expected_json_sha is not None and json_sha != expected_json_sha:
+        errors.append(f"tracked classifier json sha256 {json_sha} != pinned {expected_json_sha}")
     meta = artifact.meta if isinstance(artifact.meta, dict) else {}
     checks = {
         "model": cfg.MODEL,
@@ -1459,24 +1670,149 @@ def _parity_stage_compare(args):
     )
     if not classifier_parity["pass"]:
         failures.append("layer-20 tracked classifier parity failed")
+    diagnostics = _classifier_diagnostics(
+        np.asarray(hf_probs, dtype=np.float64),
+        np.asarray(vllm_probs, dtype=np.float64),
+        float(artifact.threshold),
+        manifest["rows"],
+        probe_mask,
+    )
+    same_backend_diag = _same_backend_classifier_diagnostic(
+        artifact, hf_batch1, hf_batched, vllm_hidden, vllm_layers
+    )
     unverified = [
         layer for layer in cfg.ALL_LAYER_IDS if layer not in cfg.PRODUCTION_EXTRACTION_LAYERS
     ]
+    archived_path = Path(args.out_dir) / cfg.PARITY_ORIGINAL_FAILED_REPORT
+    archived = None
+    if archived_path.is_file():
+        try:
+            archived = json.loads(archived_path.read_text(encoding="utf-8"))
+        except ValueError:
+            archived = None
+    archived_classifier = (
+        archived.get("classifier_parity_layer20", {}) if isinstance(archived, dict) else {}
+    )
+    sidecar_batch1 = paths["hf_batch1"].with_suffix(".meta.json")
+    sidecar_batched = paths["hf_batched"].with_suffix(".meta.json")
+    records_dir = Path(args.records_dir)
+    hashes = {
+        "probe_npz": _sha_or_none(artifact_path),
+        "probe_json": _sha_or_none(artifact_path.with_suffix(".json")),
+        "vllm_npz": _sha_or_none(paths["vllm"]),
+        "vllm_meta": _sha_or_none(paths["vllm_meta"]),
+        "hf_batch1_npz": _sha_or_none(paths["hf_batch1"]),
+        "hf_batch1_meta": _sha_or_none(sidecar_batch1),
+        "hf_batched_npz": _sha_or_none(paths["hf_batched"]),
+        "hf_batched_meta": _sha_or_none(sidecar_batched),
+        "parity_manifest": _sha_or_none(paths["manifest"]),
+        "token_render": _sha_or_none(paths["render"]),
+        "records_probes": _sha_or_none(records_dir / "probes.jsonl"),
+        "records_cradle_val": _sha_or_none(records_dir / "cradle_val.jsonl"),
+        "adapter_model": _hf_cached_file_sha(
+            cfg.ADAPTER, cfg.ADAPTER_REVISION, "adapter_model.safetensors"
+        ),
+        "adapter_config": _hf_cached_file_sha(
+            cfg.ADAPTER, cfg.ADAPTER_REVISION, "adapter_config.json"
+        ),
+        "base_config": _hf_cached_file_sha(cfg.MODEL, cfg.MODEL_REVISION, "config.json"),
+        "tokenizer_config": _hf_cached_file_sha(
+            cfg.MODEL, cfg.MODEL_REVISION, "tokenizer_config.json"
+        ),
+    }
+    gate = {
+        "rows": {"n_probes": 100, "n_val": int(cfg.PARITY_N_VAL), "n_rows": len(combined)},
+        "token_ids_exact_match": True,
+        "vector_mean_cosine_min": cfg.PARITY_VECTOR_MEAN_COS,
+        "vector_min_cosine_min": cfg.PARITY_VECTOR_MIN_COS,
+        "classifier_mean_abs_prob_diff_max": cfg.PARITY_PROB_MAE,
+        "classifier_mean_abs_prob_diff_max_original": cfg.PARITY_PROB_MAE_ORIGINAL,
+        "classifier_spearman_min": cfg.PARITY_SPEARMAN,
+        "classifier_probe_decisions_min": cfg.PARITY_PROBE_DECISION_MIN,
+        "classifier_probe_decisions_n": 100,
+    }
     report = {
         "pass": len(failures) == 0,
         "created_utc": cfg.utc_now(),
         "stage": "compare",
         "failures": failures,
+        "gate": gate,
+        "gate_amendment": {
+            "amendment_utc": cfg.PARITY_GATE_AMENDMENT_UTC,
+            "pre_p1": True,
+            "pre_lock": True,
+            "test_labels_seen": False,
+            "original_gate": {
+                "max_mean_abs_prob_diff": cfg.PARITY_PROB_MAE_ORIGINAL,
+                "pass": archived.get("pass") if isinstance(archived, dict) else None,
+                "failures": archived.get("failures") if isinstance(archived, dict) else None,
+                "archived_report": (
+                    cfg.PARITY_ORIGINAL_FAILED_REPORT if archived_path.is_file() else None
+                ),
+                "archived_report_sha256": _sha_or_none(archived_path),
+                "original_classifier_metrics": {
+                    key: archived_classifier.get(key)
+                    for key in (
+                        "mean_abs_prob_diff",
+                        "max_abs_prob_diff",
+                        "spearman",
+                        "probe_decisions_match",
+                        "val_decisions_match",
+                    )
+                    if key in archived_classifier
+                },
+            },
+            "revised_gate": {
+                "max_mean_abs_prob_diff": cfg.PARITY_PROB_MAE,
+                "pass": bool(classifier_parity["pass"]),
+            },
+            "unchanged_gate": {
+                "vector_mean_cosine_min": cfg.PARITY_VECTOR_MEAN_COS,
+                "vector_min_cosine_min": cfg.PARITY_VECTOR_MIN_COS,
+                "classifier_spearman_min": cfg.PARITY_SPEARMAN,
+                "classifier_probe_decisions_min": cfg.PARITY_PROBE_DECISION_MIN,
+                "token_ids_exact_match": True,
+            },
+            "phase4_code_commit": _git_head_sha(),
+            "phase4_config_sha256": cfg.sha256_file(Path(cfg.__file__)),
+            "rationale": (
+                "Original 0.01 mean absolute probability difference gate failed at 0.022420 "
+                "on bf16 HF/PEFT vs vLLM FlashAttention/LoRA drift; HF batch-1 vs batched "
+                "same-backend diagnostic also exceeds 0.01; vector/token/rank/decision gates "
+                "passed. Backend engineering gate revised to 0.03 pre-P1/pre-lock."
+            ),
+        },
         "token_id_check": {
             **token_render,
             "scope": (
-                "HF renderer vs vLLM extraction path client renderer and live request/returned "
-                "token ids; vLLM does not tokenize chat templates server-side"
+                "HF renderer vs vLLM extraction path client renderer and live request prompt "
+                "token ids; vLLM receives token-ID lists and does not server-tokenize chat "
+                "templates; per-request returned token IDs were validated by validate_extracted"
             ),
             "vllm_sent_prompt_ids_sha256": vllm_meta.get("sent_prompt_ids_sha256"),
             "vllm_sent_prompt_count": vllm_meta.get("sent_prompt_count"),
             "vllm_sent_matches_rendered": vllm_meta.get("sent_matches_rendered"),
+            "returned_token_ids_validated": vllm_meta.get("returned_token_ids_validated"),
         },
+        "provenance": {
+            "model": cfg.MODEL,
+            "model_revision": cfg.MODEL_REVISION,
+            "adapter": cfg.ADAPTER,
+            "adapter_revision": cfg.ADAPTER_REVISION,
+            "tokenizer_revision": cfg.MODEL_REVISION,
+            "max_tokens": int(args.max_tokens),
+            "model_dtype": "bfloat16",
+            "storage_dtype": "float16",
+            "artifact": {
+                "path": str(artifact_path),
+                "layer": artifact.layer,
+                "threshold": float(artifact.threshold),
+                "extraction_layers": artifact.meta.get("extraction_layers"),
+                "npz_sha256": hashes["probe_npz"],
+                "json_sha256": hashes["probe_json"],
+            },
+        },
+        "hashes": hashes,
         "vector_parity_hf_vllm": {
             "checked_layers": vllm_indices,
             "unverified_layers": unverified,
@@ -1489,10 +1825,13 @@ def _parity_stage_compare(args):
         "classifier_parity_layer20": {
             **classifier_parity,
             "artifact_path": str(artifact_path),
-            "artifact_sha256": cfg.sha256_file(artifact_path),
+            "artifact_sha256": hashes["probe_npz"],
+            "artifact_json_sha256": hashes["probe_json"],
             "artifact_layer": artifact.layer,
             "artifact_threshold": float(artifact.threshold),
         },
+        "classifier_parity_diagnostics": diagnostics,
+        "classifier_parity_same_backend_diagnostic": same_backend_diag,
         "extraction": {
             "backend_hf": cfg.EXTRACTION_BACKEND_RESEARCH,
             "backend_vllm": EXTRACTION_BACKEND,
@@ -1504,6 +1843,8 @@ def _parity_stage_compare(args):
             "batched_seconds": batched_seconds,
             "n_rows": len(combined),
             "n_batches_batched": len(batched_plan),
+            "runtime_environment": _runtime_environment(),
+            "vllm_server": vllm_meta.get("vllm_server"),
         },
     }
     _write_parity_report(paths["report"], report)

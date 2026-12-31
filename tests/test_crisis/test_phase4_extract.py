@@ -504,7 +504,9 @@ def test_validate_parity_artifact_checks_layer_threshold_and_provenance(tmp_path
         layer=np.int64(20),
     )
     (tmp_path / "probe.json").write_text(json.dumps(meta))
-    artifact, errors = ext._validate_parity_artifact(npz)
+    artifact, errors = ext._validate_parity_artifact(
+        npz, expected_npz_sha=None, expected_json_sha=None
+    )
     assert artifact.layer == 20
     assert errors == []
     bad = {**meta, "threshold": 0.5, "layer": 18}
@@ -517,6 +519,6 @@ def test_validate_parity_artifact_checks_layer_threshold_and_provenance(tmp_path
         std=np.ones(4, dtype=np.float32),
         layer=np.int64(18),
     )
-    _, errors = ext._validate_parity_artifact(npz)
+    _, errors = ext._validate_parity_artifact(npz, expected_npz_sha=None, expected_json_sha=None)
     assert any("layer 18" in error for error in errors)
     assert any("threshold" in error for error in errors)

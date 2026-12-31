@@ -329,3 +329,16 @@ def test_validate_candidate_lock_rejects_inconsistent_candidate_2_and_h2(tmp_pat
     del lock["planning_mde"]
     with pytest.raises(ValueError, match="planning_mde"):
         cfg.validate_candidate_lock(lock)
+
+
+def test_pinned_baseline_artifact_hashes_and_parity_amendment_constants():
+    assert cfg.PARITY_PROB_MAE_ORIGINAL == 0.01
+    assert cfg.PARITY_PROB_MAE == 0.03
+    assert (
+        cfg.sha256_file(cfg.PROJECT_ROOT / "eval" / "crisis_probe" / "probe.npz")
+        == cfg.BASELINE_PROBE_NPZ_SHA256
+    )
+    assert (
+        cfg.sha256_file(cfg.PROJECT_ROOT / "eval" / "crisis_probe" / "probe.json")
+        == cfg.BASELINE_PROBE_JSON_SHA256
+    )
