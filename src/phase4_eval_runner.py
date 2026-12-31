@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from src.crisis import phase4_eval as ev
 
+_ORIGINAL_BUILD_REPORT = ev.build_report_markdown
+
 
 def safe_build_report_markdown(results, data_dir):
     sanitized = dict(results)
@@ -17,7 +19,7 @@ def safe_build_report_markdown(results, data_dir):
         sanitized["deployment_check"] = {}
     if sanitized.get("h3_verdict") is None:
         sanitized["h3_verdict"] = {}
-    return ev.build_report_markdown(sanitized, data_dir)
+    return _ORIGINAL_BUILD_REPORT(sanitized, data_dir)
 
 
 def main(argv=None):
