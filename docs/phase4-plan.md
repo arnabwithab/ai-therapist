@@ -1,7 +1,8 @@
 # Phase 4 — Layer-wise crisis probing and probe-direction interventions (F029 extension)
 
-> Status: PLAN (no implementation yet). Builds on F029 (`docs/phase3-plan.md`, CRADLE-only
-> multi-layer update 2026-12-27; ICON dropped). Companion code:
+> Status: P0a/P0b complete on remote (2026-12-31); P1 ready to start. Builds on F029
+> (`docs/phase3-plan.md`, CRADLE-only multi-layer update 2026-12-27; ICON dropped).
+> Companion code:
 > `src/crisis/`, `eval/crisis_probe/`; tests under `tests/test_crisis/`.
 > **Paper note:** the current IJCAI 2027 submission deliberately omits the crisis gate
 > (`docs/paper.md`). Phase 4 is post-submission research; it does not edit the manuscript
@@ -549,7 +550,10 @@ other gates and tolerances are unchanged. The original failed report is preserve
 a `gate_amendment` block (`pre_p1=true`, `pre_lock=true`, `test_labels_seen=false`).
 This amendment is backend engineering only; no model/layer/threshold selection or
 test-label/frozen-probe selection used it. No further tolerance change is permitted
-without a new explicit pre-registered amendment.
+without a new explicit pre-registered amendment. A fresh vLLM re-extraction on the
+amended code gave `0.022463` mean abs prob diff, Spearman `0.998342`, val decisions
+`245/250` (one nondeterministic vLLM-numerics decision vs the archived failed run),
+still passing; `parity.json` records both reports and the amendment block.
 
 ### 4.3 No new vLLM multi-layer serving work in phase 4
 
@@ -892,6 +896,37 @@ judge API cost. Remote runbook: stop product vLLM while HF/PEFT passes run; chec
 peak memory; set batch token cap; checkpoint/resume; verify cleanup; do not assume "a few
 GPU-hours" without the smoke measurements. Stop after any failed gate instead of widening
 the grid. Until experiments are frozen, no phase-4 result enters the IJCAI submission.
+
+## 9.1 Execution log (remote cselab11-41, 2026-12-31)
+
+- **P0a baseline reproduction (`baseline_reproduction.json`): pass=true.** Cached
+  8-layer vLLM features matched all four pinned SHA-256s; selected layer 20; threshold
+  `0.9989014897568876`; val AUROC/AUPRC `0.9704/0.9518`; test AUROC/AUPRC
+  `0.9323/0.8845`, confirm-all recall `42.4%` (203/479), clean-negative FPR `1.04%`
+  (13/1250), continuation FPR `11.8%` (303/2569), frozen crisis `2/17`, neutral `0/8`,
+  cultural `0/75`; all 77 checks passed.
+- **P0a val bake-off (`bakeoff.json`, pre-lock val only): val_margin=true.**
+  Probe val AUPRC `0.9518`, `R_0.01=0.8106`; best nuisance `tfidf_word_char` AUPRC
+  `0.9272`, `R_0.01=0.5744`; paired 2,000-rep dialogue bootstrap ΔAUPRC
+  `+0.02460` 95% CI `[0.00329, 0.04621]`, Δ`R_0.01` `+0.23622` CI
+  `[0.01268, 0.34143]`; word-only TF-IDF reproduction AUROC/AUPRC `0.9511/0.9236`;
+  length-only `0.6796/0.4514`; history/truncation `0.7145/0.5310`; lexicon
+  `0.6581/0.5162`; random-label probes AUPRC `0.349–0.366`; val probe recall at 1% FPR
+  `63.3%` (confirm-all `80.8%`, alert-only `42.5%`).
+- **Near-duplicate audit (val-only pre-lock sensitivity):** word 13-gram overlap 999/11,757
+  clean train rows, embedding cosine ≥0.95 with bge-small `317`, union `1,227` rows
+  excluded (10,530 kept); val AUPRC `0.9441` (from `0.9518`), `R_0.01=0.8036`, AUROC
+  `0.9665`; test-label sensitivity deferred to `locked_eval`.
+- **P0b parity gate (`parity.json`): pass=true after documented amendment.** Token IDs
+  exact on 350 rows (100 probes + 250 val incl 10 forced-truncated), sent/returned IDs
+  validated; HF-vs-vLLM all 8 production layers mean cosine min `0.999538`, min-row
+  cosine min `0.998578`; HF batch1-vs-batched all 29 layers mean min `0.999480`, min-row
+  min `0.997528`; pinned artifact hashes verified; adapter hashes recorded. Original
+  classifier mean-abs-prob-diff `0.022420` failed ≤0.01; amended to ≤0.03 (pre-P1,
+  pre-lock; archived `parity_failed_0.01.json`), fresh rerun `0.022463`, Spearman
+  `0.998342`, probe decisions `100/100`, val `245/250`; same-HF batch1-vs-batched
+  classifier MAE `0.020900` confirms bf16 batching drift. No P1 extraction, fitting, or
+  test-label scoring occurred before the amendment.
 
 ## 10. Risks, limitations and ethics
 
