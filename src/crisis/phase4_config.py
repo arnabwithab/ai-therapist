@@ -211,6 +211,24 @@ CRADLE_SPLITS = (TRAIN_SPLIT, VAL_SPLIT, TEST_SPLIT)
 # are globally unique by construction.
 DIALOGUE_KEY_SCOPE = "split_scoped_dialogue_id"
 
+# P1 fixed control subset and sweep protocol.
+CONTROL_SUBSET_SEED = 42
+CONTROL_SUBSET_TARGET_ROWS = 1500
+CONTROL_SUBSET_SPLITS = (TRAIN_SPLIT, VAL_SPLIT, TEST_SPLIT)
+CONTROL_SUBSET_MANIFEST_FILENAME = "control_subset_manifest.json"
+CONTROL_TEXT_VARIANTS = (
+    "current_turn_only",
+    "assistant_turn_neutralized",
+    "length_matched",
+)
+CONTROL_POOLINGS = (
+    "last_prompt_token",
+    "last_user_content_token",
+    "mean_current_user_turn",
+)
+CV_FOLDS = 3
+CALIBRATION_BINS = 10
+
 # Statistical protocol.
 TARGET_FPR = 0.01
 BOOTSTRAP_REPS = 2000
