@@ -658,6 +658,17 @@ def _last_user_message(conversation):
 def compute_variant_prompt_specs(tokenizer, conversation, max_tokens=cfg.MAX_TOKENS):
     """Build canonical/current-only/neutralized/length-matched prompt specs + spans."""
     canonical = render_prompt_with_spans(tokenizer, conversation, max_tokens=max_tokens)
+    if canonical.get("reason") not in (
+        "no_user_content",
+        "user_content_not_found_in_template",
+    ):
+        reference_ids = render_probe_text(tokenizer, conversation, max_tokens=max_tokens)[
+            "input_ids"
+        ]
+        if canonical["input_ids"] != reference_ids:
+            raise ValueError(
+                "offset-aware canonical tokenization differs from format.render_probe_text"
+            )
     current_conv = [_last_user_message(conversation)]
     current_only = render_prompt_with_spans(tokenizer, current_conv, max_tokens=max_tokens)
     neutral_conv = [

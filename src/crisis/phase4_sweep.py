@@ -426,6 +426,8 @@ def _existing_research_file_matches(path, metadata):
         "adapter_revision",
         "max_tokens",
         "layers",
+        "variant",
+        "pooling",
     ):
         if sidecar.get(key) != metadata.get(key):
             return False
