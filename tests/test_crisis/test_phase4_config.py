@@ -342,3 +342,11 @@ def test_pinned_baseline_artifact_hashes_and_parity_amendment_constants():
         cfg.sha256_file(cfg.PROJECT_ROOT / "eval" / "crisis_probe" / "probe.json")
         == cfg.BASELINE_PROBE_JSON_SHA256
     )
+
+
+def test_control_subset_manifest_constants_are_frozen():
+    assert cfg.CONTROL_SUBSET_SEED == 42
+    assert cfg.CONTROL_SUBSET_TARGET_ROWS == 1500
+    assert cfg.CONTROL_SUBSET_MANIFEST_SHA256.startswith("ff59fbe0")
+    assert cfg.CONTROL_SUBSET_COUNTS["total_rows"] == 1517
+    assert cfg.CONTROL_SUBSET_COUNTS["by_split"]["cradle_val"] == 148

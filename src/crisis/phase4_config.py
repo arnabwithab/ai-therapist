@@ -216,6 +216,24 @@ CONTROL_SUBSET_SEED = 42
 CONTROL_SUBSET_TARGET_ROWS = 1500
 CONTROL_SUBSET_SPLITS = (TRAIN_SPLIT, VAL_SPLIT, TEST_SPLIT)
 CONTROL_SUBSET_MANIFEST_FILENAME = "control_subset_manifest.json"
+CONTROL_SUBSET_ALGORITHM = (
+    "proportional_largest_remainder_sorted_strata_whole_dialogue_crossing_rng42"
+)
+CONTROL_SUBSET_MANIFEST_SHA256 = "ff59fbe05b01ffb4497a11bfbea0ae0079011f6997e277ae7fc175fedc07477e"
+CONTROL_SUBSET_COUNTS = {
+    "total_rows": 1517,
+    "n_dialogues": 407,
+    "by_split": {"cradle_train": 1167, "cradle_val": 148, "cradle_test": 202},
+    "by_stratum": {
+        "cradle_test:clean_negative": {"rows": 132, "dialogues": 17, "target_rows": 124},
+        "cradle_test:clean_positive": {"rows": 70, "dialogues": 47, "target_rows": 70},
+        "cradle_train:clean_negative": {"rows": 801, "dialogues": 93, "target_rows": 796},
+        "cradle_train:clean_positive": {"rows": 366, "dialogues": 209, "target_rows": 366},
+        "cradle_val:clean_negative": {"rows": 96, "dialogues": 11, "target_rows": 92},
+        "cradle_val:clean_positive": {"rows": 52, "dialogues": 30, "target_rows": 52},
+    },
+}
+CONTROL_SUBSET_TEST_LABEL_USE = "stratum_membership_only_no_metrics_or_fitting_prelock"
 CONTROL_TEXT_VARIANTS = (
     "current_turn_only",
     "assistant_turn_neutralized",

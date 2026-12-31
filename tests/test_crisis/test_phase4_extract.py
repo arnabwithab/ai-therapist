@@ -522,3 +522,138 @@ def test_validate_parity_artifact_checks_layer_threshold_and_provenance(tmp_path
     _, errors = ext._validate_parity_artifact(npz, expected_npz_sha=None, expected_json_sha=None)
     assert any("layer 18" in error for error in errors)
     assert any("threshold" in error for error in errors)
+
+
+class _FakeSpanTokenizer:
+    pad_token_id = 0
+    eos_token_id = 0
+
+    def __init__(self, drop_content=False):
+        self.drop_content = drop_content
+        self.chat_template = "fake-template"
+
+    def apply_chat_template(self, messages, **kwargs):
+        if self.drop_content:
+            return "template without content"
+        parts = []
+        for message in messages:
+            parts.append(f"<{message['role']}> {message['content']} </{message['role']}>")
+        return " ".join(parts) + " <assistant>"
+
+    def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
+        import re
+
+        spans = [(m.start(), m.end()) for m in re.finditer(r"\S+", text)]
+        ids = [sum(ord(ch) for ch in text[s:e]) % 997 + 1 for s, e in spans]
+        if return_offsets_mapping:
+            return {"input_ids": ids, "offset_mapping": spans}
+        return {"input_ids": ids}
+
+
+def test_render_prompt_with_spans_and_variants_with_fake_tokenizer():
+    tokenizer = _FakeSpanTokenizer()
+    conversation = [
+        {"role": "user", "content": "older question"},
+        {"role": "assistant", "content": "older answer"},
+        {"role": "user", "content": "current risk message"},
+    ]
+    spec = ext.render_prompt_with_spans(tokenizer, conversation, max_tokens=128)
+    assert spec["valid_span"] is True
+    assert spec["last_user_index"] is not None
+    assert spec["user_token_indices"]
+    assert (
+        spec["input_ids"]
+        == ext._render_token_ids(tokenizer, [{"conversation": conversation}], 128)[0]
+    )
+    # Every mapped user token offset overlaps the current user content substring.
+    from src.crisis.format import build_probe_messages
+
+    text = tokenizer.apply_chat_template(build_probe_messages(conversation), tokenize=False)
+    start = text.rfind("current risk message")
+    end = start + len("current risk message")
+    for index in spec["user_token_indices"]:
+        tok_start, tok_end = spec["token_offsets"][index]
+        assert tok_end > start and tok_start < end
+
+    variants = ext.compute_variant_prompt_specs(tokenizer, conversation, max_tokens=128)
+    assert variants["valid"] is True
+    assert variants["current_turn_only"]["valid_span"] is True
+    assert variants["assistant_turn_neutralized"]["valid_span"] is True
+    assert variants["length_matched"]["valid_span"] is True
+    assert len(variants["length_matched"]["input_ids"]) == min(
+        len(variants["canonical"]["input_ids"]),
+        len(variants["current_turn_only"]["input_ids"]),
+    )
+    assert (
+        variants["length_matched"]["input_ids"]
+        == variants["canonical"]["input_ids"][-len(variants["length_matched"]["input_ids"]) :]
+    )
+    neutral_text = tokenizer.apply_chat_template(
+        [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "."},
+            {"role": "user", "content": "current risk message"},
+            {"role": "assistant", "content": "."},
+        ],
+        tokenize=False,
+    )
+    assert "<assistant> . </assistant>" in neutral_text
+
+    dropped = ext.compute_variant_prompt_specs(
+        _FakeSpanTokenizer(drop_content=True), conversation, 128
+    )
+    assert dropped["valid"] is False
+    assert dropped["canonical"]["valid_span"] is False
+    assert "canonical" in dropped["dropped_reasons"]
+
+
+def test_extract_batch_pooled_features_handles_left_padding():
+    import torch
+
+    class Embed(torch.nn.Module):
+        def forward(self, ids):
+            base = ids.to(torch.float32).unsqueeze(-1)
+            return torch.cat([base, base * 2.0], dim=-1)
+
+    class Layer(torch.nn.Module):
+        def __init__(self, offset):
+            super().__init__()
+            self.offset = offset
+
+        def forward(self, hidden, **kwargs):
+            return hidden + self.offset
+
+    class Backbone(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = Embed()
+            self.layers = torch.nn.ModuleList([Layer(10.0), Layer(20.0)])
+
+        def forward(self, input_ids, attention_mask, position_ids, use_cache=False):
+            hidden = self.embed_tokens(input_ids)
+            for layer in self.layers:
+                hidden = layer(hidden)
+            return hidden
+
+    bundle = {"backbone": Backbone(), "device": "cpu"}
+    batch_ids = [[5, 6, 7], [8]]
+    user_indices = [[1, 2], [0]]
+    result = ext.extract_batch_pooled_with_model(
+        bundle, batch_ids, user_indices, pad_id=0, layers=[0, 1, 2]
+    )
+    prompt = result["last_prompt_token"]
+    last_user = result["last_user_content_token"]
+    mean_user = result["mean_current_user_turn"]
+    assert prompt.shape == (2, 3, 2)
+    assert last_user.shape == (2, 3, 2)
+    assert mean_user.shape == (2, 3, 2)
+    # Row 1 is left-padded [0,0,8]; layer 1 adds 10, layer 2 adds 20.
+    np.testing.assert_allclose(prompt[0, 0], [7.0, 14.0])
+    np.testing.assert_allclose(prompt[0, 2], [37.0, 44.0])
+    np.testing.assert_allclose(prompt[1, 0], [8.0, 16.0])
+    np.testing.assert_allclose(last_user[0, 0], [7.0, 14.0])
+    np.testing.assert_allclose(last_user[0, 2], [37.0, 44.0])
+    np.testing.assert_allclose(last_user[1, 0], [8.0, 16.0])
+    # Row 0 user tokens are ids 6,7 at layer 1 (+10): mean [16.5, 23.0].
+    np.testing.assert_allclose(mean_user[0, 1], [16.5, 23.0])
+    np.testing.assert_allclose(mean_user[1, 1], [18.0, 26.0])

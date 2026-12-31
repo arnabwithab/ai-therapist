@@ -1,4 +1,4 @@
-.PHONY: init setup test style check ci ingest serve model-server model-server-24g eval-rag frontend judge judge-v2 report-v2 evals-v2 compare-v2 judge-eval fetch-rag-contexts probe-data crisis-data crisis-extract crisis-train crisis-eval model-server-crisis phase4-bakeoff phase4-vllm-extract phase4-extract phase4-parity clean
+.PHONY: init setup test style check ci ingest serve model-server model-server-24g eval-rag frontend judge judge-v2 report-v2 evals-v2 compare-v2 judge-eval fetch-rag-contexts probe-data crisis-data crisis-extract crisis-train crisis-eval model-server-crisis phase4-bakeoff phase4-vllm-extract phase4-extract phase4-parity phase4-variants phase4-sweep phase4-lock clean
 
 init: ## check system prereqs (Ubuntu only) and install what's missing: python3.11+, uv
 	grep -qi ubuntu /etc/os-release || (echo "make init supports Ubuntu only" && exit 1)
@@ -144,6 +144,7 @@ model-server-crisis: ## F029: single-load DPO model server on :8000 with online 
 
 PHASE4_DATA_DIR ?= data/crisis/phase4
 PHASE4_FEATURES_DIR ?= $(PHASE4_DATA_DIR)/features
+PHASE4_VARIANTS_DIR ?= $(PHASE4_DATA_DIR)/variants
 PHASE4_VLLM_FEATURES_DIR ?= $(PHASE4_DATA_DIR)/vllm_features
 PHASE4_BAKEOFF_FEATURES_DIR ?= data/crisis/features
 PHASE4_PARITY_DIR ?= $(PHASE4_DATA_DIR)/parity
@@ -152,6 +153,14 @@ PHASE4_RECORDS_DIR ?= data/crisis/processed
 PHASE4_DATASETS ?= cradle_train,cradle_val,cradle_test,probes
 PHASE4_LIMIT ?= 0
 PHASE4_RESUME ?= 1
+HF_BATCH_SIZE ?= 8
+HF_MAX_PADDED_TOKENS_PER_BATCH ?= 4096
+BOOTSTRAP_REPS ?= 2000
+PHASE4_SKIP_CV ?=
+PHASE4_SKIP_MLP ?=
+PHASE4_SKIP_PERMUTATIONS ?=
+PHASE4_SKIP_VARIANTS ?=
+PHASE4_INCLUDE_CANDIDATE_2 ?=
 
 phase4-bakeoff: ## Phase 4 P0a: reproduce layer-20 baseline (hard gate) + pre-lock val bake-off
 	uv run --group crisis --group phase4 python -m src.crisis.phase4_baselines --mode all --features-dir $(PHASE4_BAKEOFF_FEATURES_DIR) --records-dir $(PHASE4_RECORDS_DIR) --out-dir $(PHASE4_DATA_DIR)
@@ -165,6 +174,15 @@ phase4-extract: ## Phase 4 P0b/P1: offline HF/PEFT research extraction (all laye
 
 phase4-parity: ## Phase 4 P0b: HF/PEFT vs vLLM parity gate (PHASE4_PARITY_STAGE=vllm while server up, then compare server down)
 	uv run --group crisis --group phase4 python -m src.crisis.phase4_extract --mode parity --stage $(PHASE4_PARITY_STAGE) --records-dir $(PHASE4_RECORDS_DIR) --out-dir $(PHASE4_PARITY_DIR) --vllm-url $(CRISIS_VLLM_URL) --vllm-model $(CRISIS_SERVED_MODEL) --hidden-dir $(CRISIS_HIDDEN_DIR) --probe-artifact eval/crisis_probe/probe.npz
+
+phase4-variants: ## Phase 4 P1: extract text-variant + canonical pooling features on fixed control subset
+	uv run --group crisis --group phase4 python -m src.crisis.phase4_sweep --mode variants --records-dir $(PHASE4_RECORDS_DIR) --out-dir $(PHASE4_DATA_DIR) --variants-dir $(PHASE4_VARIANTS_DIR) --max-tokens 1024 --batch-size $(HF_BATCH_SIZE) --max-padded-tokens $(HF_MAX_PADDED_TOKENS_PER_BATCH) $(if $(PHASE4_LIMIT),--limit $(PHASE4_LIMIT))
+
+phase4-sweep: ## Phase 4 P1: val-only layer curve, controls, bootstrap, variants, write curve.json/md
+	uv run --group crisis --group phase4 python -m src.crisis.phase4_sweep --mode sweep --records-dir $(PHASE4_RECORDS_DIR) --out-dir $(PHASE4_DATA_DIR) --variants-dir $(PHASE4_VARIANTS_DIR) --bootstrap-reps $(BOOTSTRAP_REPS) $(if $(PHASE4_SKIP_CV),--skip-cv) $(if $(PHASE4_SKIP_MLP),--skip-mlp) $(if $(PHASE4_SKIP_PERMUTATIONS),--skip-permutations) $(if $(PHASE4_SKIP_VARIANTS),--skip-variants)
+
+phase4-lock: ## Phase 4 P1: write candidate_lock.json + sha256 from val curve outputs
+	uv run --group crisis --group phase4 python -m src.crisis.phase4_sweep --mode lock --out-dir $(PHASE4_DATA_DIR) --repo-root $(CURDIR) $(if $(PHASE4_INCLUDE_CANDIDATE_2),--include-candidate-2)
 
 clean: ## remove build artifacts, caches, chroma index
 	rm -rf __pycache__ .pytest_cache .ruff_cache chroma/

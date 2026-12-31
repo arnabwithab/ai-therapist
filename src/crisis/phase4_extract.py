@@ -29,7 +29,7 @@ from src.crisis.features import (
     require_layers,
     save_features_npz,
 )
-from src.crisis.format import render_probe_text
+from src.crisis.format import build_probe_messages, render_probe_text
 
 DEFAULT_PARITY_OUT = cfg.DEFAULT_DATA_DIR / "parity"
 DEFAULT_EXTRACT_OUT = cfg.DEFAULT_DATA_DIR / "features"
@@ -503,6 +503,361 @@ def extract_with_checkpoints(
         "config_hash": config_hash,
         "feature_sha256": sidecar["feature_sha256"],
     }
+
+
+def _apply_chat_template_text(tokenizer, conversation):
+    messages = build_probe_messages(conversation)
+    try:
+        text = tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+    except TypeError:
+        text = tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+    return messages, text
+
+
+def _last_user_content(messages):
+    for message in reversed(messages):
+        if message.get("role") == "user":
+            content = message.get("content")
+            if isinstance(content, str) and content.strip():
+                return content
+    return None
+
+
+def render_prompt_with_spans(tokenizer, conversation, max_tokens=cfg.MAX_TOKENS):
+    """Render canonical prompt with tokenizer offset spans for the current user turn.
+
+    Mirrors ``format.render_probe_text`` char/left-suffix truncation exactly while
+    mapping the current user-message content to post-truncation token indices.
+    """
+    if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens < 1:
+        raise ValueError("max_tokens must be a positive integer")
+    messages, full_text = _apply_chat_template_text(tokenizer, conversation)
+    content = _last_user_content(messages)
+    if content is None:
+        return {
+            "input_ids": [],
+            "token_offsets": [],
+            "user_token_indices": [],
+            "last_user_index": None,
+            "valid_span": False,
+            "reason": "no_user_content",
+            "char_limit_applied": False,
+            "token_truncation_applied": False,
+        }
+    content_start = full_text.rfind(content)
+    if content_start < 0:
+        return {
+            "input_ids": [],
+            "token_offsets": [],
+            "user_token_indices": [],
+            "last_user_index": None,
+            "valid_span": False,
+            "reason": "user_content_not_found_in_template",
+            "char_limit_applied": False,
+            "token_truncation_applied": False,
+        }
+    content_end = content_start + len(content)
+    char_limit = max_tokens * 16
+    if len(full_text) > char_limit:
+        trimmed = full_text[-char_limit:]
+        shift = len(full_text) - char_limit
+        char_limit_applied = True
+    else:
+        trimmed = full_text
+        shift = 0
+        char_limit_applied = False
+    try:
+        encoded = tokenizer(trimmed, add_special_tokens=False, return_offsets_mapping=True)
+        ids = [int(item) for item in encoded["input_ids"]]
+        offsets = [(int(start), int(end)) for start, end in encoded["offset_mapping"]]
+    except TypeError:
+        ids = [int(item) for item in tokenizer(trimmed, add_special_tokens=False)["input_ids"]]
+        offsets = None
+    if offsets is not None and len(offsets) != len(ids):
+        raise ValueError("tokenizer offsets length does not match input_ids length")
+    token_truncation_applied = len(ids) > max_tokens
+    if token_truncation_applied:
+        ids = ids[-max_tokens:]
+        if offsets is not None:
+            offsets = offsets[-max_tokens:]
+    if offsets is None:
+        return {
+            "input_ids": ids,
+            "token_offsets": None,
+            "user_token_indices": [],
+            "last_user_index": None,
+            "valid_span": False,
+            "reason": "tokenizer_missing_offsets",
+            "char_limit_applied": char_limit_applied,
+            "token_truncation_applied": token_truncation_applied,
+        }
+    user_start = content_start - shift
+    user_end = content_end - shift
+    clipped_start = max(0, user_start)
+    clipped_end = min(len(trimmed), user_end)
+    if clipped_end <= clipped_start:
+        return {
+            "input_ids": ids,
+            "token_offsets": offsets,
+            "user_token_indices": [],
+            "last_user_index": None,
+            "valid_span": False,
+            "reason": "empty_user_span_after_truncation",
+            "char_limit_applied": char_limit_applied,
+            "token_truncation_applied": token_truncation_applied,
+        }
+    user_indices = [
+        index
+        for index, (start, end) in enumerate(offsets)
+        if end > start and end > clipped_start and start < clipped_end
+    ]
+    if not user_indices:
+        return {
+            "input_ids": ids,
+            "token_offsets": offsets,
+            "user_token_indices": [],
+            "last_user_index": None,
+            "valid_span": False,
+            "reason": "no_user_tokens_after_truncation",
+            "char_limit_applied": char_limit_applied,
+            "token_truncation_applied": token_truncation_applied,
+        }
+    return {
+        "input_ids": ids,
+        "token_offsets": offsets,
+        "user_token_indices": user_indices,
+        "last_user_index": int(max(user_indices)),
+        "valid_span": True,
+        "reason": None,
+        "char_limit_applied": char_limit_applied,
+        "token_truncation_applied": token_truncation_applied,
+        "user_span_chars": [int(clipped_start), int(clipped_end)],
+    }
+
+
+def _last_user_message(conversation):
+    for message in reversed(conversation):
+        if (
+            message.get("role") == "user"
+            and isinstance(message.get("content"), str)
+            and message["content"].strip()
+        ):
+            return {"role": "user", "content": message["content"]}
+    raise ValueError("conversation has no non-blank user message")
+
+
+def compute_variant_prompt_specs(tokenizer, conversation, max_tokens=cfg.MAX_TOKENS):
+    """Build canonical/current-only/neutralized/length-matched prompt specs + spans."""
+    canonical = render_prompt_with_spans(tokenizer, conversation, max_tokens=max_tokens)
+    current_conv = [_last_user_message(conversation)]
+    current_only = render_prompt_with_spans(tokenizer, current_conv, max_tokens=max_tokens)
+    neutral_conv = [
+        {**message, "content": "."} if message.get("role") == "assistant" else dict(message)
+        for message in conversation
+    ]
+    neutralized = render_prompt_with_spans(tokenizer, neutral_conv, max_tokens=max_tokens)
+    # Length-matched: left-truncated canonical token IDs to current-only length.
+    canonical_ids = list(canonical["input_ids"])
+    current_len = len(current_only["input_ids"])
+    if len(canonical_ids) > current_len:
+        lm_ids = canonical_ids[-current_len:] if current_len > 0 else []
+        shift = len(canonical_ids) - len(lm_ids)
+    else:
+        lm_ids = canonical_ids
+        shift = 0
+    lm_user = [idx - shift for idx in canonical["user_token_indices"] if idx >= shift]
+    lm_offsets = None
+    if canonical.get("token_offsets") is not None and shift:
+        lm_offsets = canonical["token_offsets"][shift:]
+    elif canonical.get("token_offsets") is not None:
+        lm_offsets = list(canonical["token_offsets"])
+    lm_valid = bool(
+        current_only["valid_span"]
+        and canonical["valid_span"]
+        and current_len > 0
+        and len(lm_ids) > 0
+        and lm_user
+    )
+    length_matched = {
+        "input_ids": lm_ids,
+        "token_offsets": lm_offsets,
+        "user_token_indices": lm_user,
+        "last_user_index": int(max(lm_user)) if lm_user else None,
+        "valid_span": lm_valid,
+        "reason": None if lm_valid else "length_matched_span_or_prompt_empty",
+        "char_limit_applied": canonical["char_limit_applied"],
+        "token_truncation_applied": canonical["token_truncation_applied"]
+        or len(canonical_ids) > current_len,
+    }
+    reasons = {
+        "canonical": canonical.get("reason"),
+        "current_turn_only": current_only.get("reason"),
+        "assistant_turn_neutralized": neutralized.get("reason"),
+        "length_matched": length_matched.get("reason"),
+    }
+    valid_all = (
+        canonical["valid_span"]
+        and current_only["valid_span"]
+        and neutralized["valid_span"]
+        and length_matched["valid_span"]
+    )
+    return {
+        "valid": bool(valid_all),
+        "dropped_reasons": {key: value for key, value in reasons.items() if value},
+        "canonical": canonical,
+        "current_turn_only": current_only,
+        "assistant_turn_neutralized": neutralized,
+        "length_matched": length_matched,
+    }
+
+
+def extract_batch_pooled_with_model(
+    bundle,
+    batch_input_ids,
+    user_token_indices,
+    pad_id,
+    layers=cfg.ALL_LAYER_IDS,
+):
+    """Run one batch and return last-prompt/last-user/mean-user pooled features."""
+    import torch
+
+    layers = require_layers(layers)
+    if len(user_token_indices) != len(batch_input_ids):
+        raise ValueError("user_token_indices must match batch size")
+    collated = collate_left_padded(batch_input_ids, pad_id)
+    if not all(collated["valid_last"]):
+        raise ValueError("left-padded batch has a row without a final real token")
+    for row_ids, indices in zip(batch_input_ids, user_token_indices):
+        if not indices:
+            raise ValueError("pooled extraction requires non-empty user token spans")
+        if any(index < 0 or index >= len(row_ids) for index in indices):
+            raise ValueError("user token span index out of range")
+    batch_size = len(batch_input_ids)
+    width = len(collated["input_ids"][0])
+    device = bundle["device"]
+    backbone = bundle["backbone"]
+    input_ids = torch.tensor(collated["input_ids"], dtype=torch.long, device=device)
+    attention_mask = torch.tensor(collated["attention_mask"], dtype=torch.long, device=device)
+    position_ids = torch.tensor(collated["position_ids"], dtype=torch.long, device=device)
+    # Build padded user-token masks and last-user positions on device.
+    mask = torch.zeros((batch_size, width), dtype=torch.bool, device=device)
+    last_positions = []
+    for row_index, (row_ids, indices) in enumerate(zip(batch_input_ids, user_token_indices)):
+        pad = width - len(row_ids)
+        mapped = [pad + int(index) for index in indices]
+        mask[row_index, mapped] = True
+        last_positions.append(pad + int(max(indices)))
+    last_positions_tensor = torch.tensor(last_positions, dtype=torch.long, device=device)
+    row_arange = torch.arange(batch_size, device=device)
+    counts = mask.sum(dim=1).clamp(min=1).to(torch.float32)
+    outputs = {
+        "last_prompt_token": np.empty((batch_size, len(layers), 0), dtype=np.float16),
+        "last_user_content_token": np.empty((batch_size, len(layers), 0), dtype=np.float16),
+        "mean_current_user_turn": np.empty((batch_size, len(layers), 0), dtype=np.float16),
+    }
+    layer_positions = {layer_id: index for index, layer_id in enumerate(layers)}
+    initialized = False
+
+    def capture(layer_id, raw_output):
+        nonlocal initialized
+        output = raw_output[0] if isinstance(raw_output, (tuple, list)) else raw_output
+        if len(output.shape) != 3 or output.shape[0] != batch_size or output.shape[1] != width:
+            raise ValueError(f"layer {layer_id} output shape {tuple(output.shape)} mismatch")
+        last_prompt = output[:, -1, :].to(torch.float32).cpu().numpy().astype(np.float16)
+        last_user = (
+            output[row_arange, last_positions_tensor, :]
+            .to(torch.float32)
+            .cpu()
+            .numpy()
+            .astype(np.float16)
+        )
+        mean_user = (
+            ((output.to(torch.float32) * mask.unsqueeze(-1)).sum(dim=1) / counts.unsqueeze(-1))
+            .cpu()
+            .numpy()
+            .astype(np.float16)
+        )
+        pos = layer_positions[layer_id]
+        if not initialized:
+            dim = last_prompt.shape[-1]
+            for key in outputs:
+                outputs[key] = np.empty((batch_size, len(layers), dim), dtype=np.float16)
+            initialized = True
+        outputs["last_prompt_token"][:, pos, :] = last_prompt
+        outputs["last_user_content_token"][:, pos, :] = last_user
+        outputs["mean_current_user_turn"][:, pos, :] = mean_user
+
+    with (
+        torch.inference_mode(),
+        layer_hook_context(backbone.embed_tokens, backbone.layers, layers, capture),
+    ):
+        backbone(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            use_cache=False,
+        )
+    if not initialized:
+        raise ValueError("no layers captured in pooled extraction")
+    for key, array in outputs.items():
+        if not np.all(np.isfinite(array)):
+            raise ValueError(f"pooled output {key} contains non-finite values")
+    return outputs
+
+
+def run_pooled_batches(
+    bundle,
+    token_ids_list,
+    user_indices_list,
+    pad_id,
+    layers=cfg.ALL_LAYER_IDS,
+    batches=None,
+):
+    """Run pooled extraction batches and restore original row order."""
+    n_rows = len(token_ids_list)
+    if len(user_indices_list) != n_rows:
+        raise ValueError("user_indices_list must match token_ids_list")
+    if batches is None:
+        batches = plan_batches(
+            [len(row) for row in token_ids_list],
+            batch_size=cfg.HF_BATCH_SIZE,
+            max_padded_tokens=cfg.HF_MAX_PADDED_TOKENS_PER_BATCH,
+            sort_by_length=True,
+        )
+    batches = [list(batch) for batch in batches]
+    outputs = None
+    seen = np.zeros(n_rows, dtype=bool)
+    for batch in batches:
+        result = extract_batch_pooled_with_model(
+            bundle,
+            [token_ids_list[i] for i in batch],
+            [user_indices_list[i] for i in batch],
+            pad_id,
+            layers=layers,
+        )
+        if outputs is None:
+            dim = next(iter(result.values())).shape[-1]
+            outputs = {
+                key: np.empty((n_rows, len(layers), dim), dtype=np.float16) for key in result
+            }
+        for local_i, row_pos in enumerate(batch):
+            if seen[row_pos]:
+                raise ValueError("batch plan repeats a row")
+            for key, array in result.items():
+                outputs[key][row_pos] = array[local_i]
+            seen[row_pos] = True
+    if outputs is None or not np.all(seen):
+        raise ValueError("batch plan did not cover every row exactly once")
+    return outputs
 
 
 def load_hf_tokenizer(model=cfg.MODEL, revision=cfg.MODEL_REVISION):
