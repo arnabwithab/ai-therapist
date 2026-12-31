@@ -1,4 +1,4 @@
-.PHONY: init setup test style check ci ingest serve model-server model-server-24g eval-rag frontend judge judge-v2 report-v2 evals-v2 compare-v2 judge-eval fetch-rag-contexts probe-data crisis-data crisis-extract crisis-train crisis-eval model-server-crisis phase4-bakeoff phase4-vllm-extract phase4-extract phase4-parity phase4-variants phase4-sweep phase4-lock clean
+.PHONY: init setup test style check ci ingest serve model-server model-server-24g eval-rag frontend judge judge-v2 report-v2 evals-v2 compare-v2 judge-eval fetch-rag-contexts probe-data crisis-data crisis-extract crisis-train crisis-eval model-server-crisis phase4-bakeoff phase4-vllm-extract phase4-extract phase4-parity phase4-variants phase4-sweep phase4-lock phase4-eval clean
 
 init: ## check system prereqs (Ubuntu only) and install what's missing: python3.11+, uv
 	grep -qi ubuntu /etc/os-release || (echo "make init supports Ubuntu only" && exit 1)
@@ -183,6 +183,9 @@ phase4-sweep: ## Phase 4 P1: val-only layer curve, controls, bootstrap, variants
 
 phase4-lock: ## Phase 4 P1: write candidate_lock.json + sha256 from val curve outputs
 	uv run --group crisis --group phase4 python -m src.crisis.phase4_sweep --mode lock --out-dir $(PHASE4_DATA_DIR) --repo-root $(CURDIR) $(if $(PHASE4_INCLUDE_CANDIDATE_2),--include-candidate-2)
+
+phase4-eval: ## Phase 4 P3: locked_eval (requires committed phase4_lock.sha256; needs crisis vLLM server for fresh layers)
+	uv run --group crisis --group phase4 python -m src.crisis.phase4_eval --records-dir $(PHASE4_RECORDS_DIR) --vllm-url $(CRISIS_VLLM_URL) --vllm-model $(CRISIS_SERVED_MODEL) --hidden-dir $(CRISIS_HIDDEN_DIR)
 
 clean: ## remove build artifacts, caches, chroma index
 	rm -rf __pycache__ .pytest_cache .ruff_cache chroma/
