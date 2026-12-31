@@ -359,9 +359,31 @@ def _make_lock_repo(tmp_path, curve_payload):
     for name in cfg.PREEXISTING_FEATURE_BASENAMES:
         (repo / "data" / "crisis" / "features" / name).write_bytes(b"cached")
         (data_dir / "features" / name).write_bytes(b"hf")
+    hf_feature_hashes = {
+        split: cfg.sha256_file(data_dir / "features" / f"{split}.npz")
+        for split in (cfg.TRAIN_SPLIT, cfg.VAL_SPLIT, cfg.TEST_SPLIT, cfg.PROBES_SPLIT)
+    }
+    curve_payload = {**curve_payload, "feature_hashes": hf_feature_hashes}
     (data_dir / "curve.json").write_text(json.dumps(curve_payload))
     np.savez(data_dir / "curve_probes.npz", layers=np.asarray([20]), weights=np.zeros((1, 2)))
-    (data_dir / "curve_probes.meta.json").write_text("{}")
+    (data_dir / "curve_probes.meta.json").write_text(
+        json.dumps(
+            {
+                "npz_sha256": cfg.sha256_file(data_dir / "curve_probes.npz"),
+                "feature_hashes": hf_feature_hashes,
+            }
+        )
+    )
+    (data_dir / "baseline_reproduction.json").write_text("{}")
+    (data_dir / "bakeoff.json").write_text("{}")
+    (data_dir / "parity").mkdir(parents=True)
+    (data_dir / "parity" / "parity.json").write_text("{}")
+    (data_dir / "variants").mkdir()
+    (data_dir / "variants" / "variant_specs.json").write_text("{}")
+    for filename in sw.VARIANT_FEATURE_FILES.values():
+        (data_dir / "variants" / filename).write_bytes(b"variant")
+        (data_dir / "variants" / filename).with_suffix(".meta.json").write_text("{}")
+    (data_dir / "variants_comparison.json").write_text("{}")
     input_hashes = {
         split: cfg.sha256_file(repo / "data" / "crisis" / "processed" / f"{split}.jsonl")
         for split in cfg.CONTROL_SUBSET_SPLITS
@@ -461,6 +483,54 @@ def test_write_candidate_lock_rejects_dirty_src_crisis(tmp_path, monkeypatch):
     (repo / "src" / "crisis" / "phase4_sweep.py").write_text("# dirty\n")
     with pytest.raises(ValueError, match="uncommitted"):
         sw.write_candidate_lock(data_dir=data_dir, repo_root=repo)
+
+
+def test_write_candidate_lock_checks_curve_bindings_and_p0_artifacts(tmp_path, monkeypatch):
+    layers = [{"layer": layer, "val_auprc": 0.50} for layer in cfg.ALL_LAYER_IDS]
+    layers[20]["val_auprc"] = 0.95
+    curve = {
+        "pre_lock_val_only": True,
+        "layers": layers,
+        "candidate_1": {"layer": 20},
+        "p2_L_star": {"layer": 20},
+        "planning_mde": _mde_payload(0.0, candidate_layer=20),
+        "bootstrap": {},
+    }
+    repo, data_dir = _make_lock_repo(tmp_path / "a", curve)
+    manifest = data_dir / cfg.CONTROL_SUBSET_MANIFEST_FILENAME
+    monkeypatch.setattr(cfg, "CONTROL_SUBSET_MANIFEST_SHA256", cfg.sha256_file(manifest))
+    stored_curve = json.loads((data_dir / "curve.json").read_text())
+    stored_curve["feature_hashes"][cfg.TRAIN_SPLIT] = "0" * 64
+    (data_dir / "curve.json").write_text(json.dumps(stored_curve))
+    with pytest.raises(ValueError, match="curve.json feature_hashes"):
+        sw.write_candidate_lock(data_dir=data_dir, repo_root=repo)
+    repo2, data_dir2 = _make_lock_repo(tmp_path / "b", curve)
+    manifest2 = data_dir2 / cfg.CONTROL_SUBSET_MANIFEST_FILENAME
+    monkeypatch.setattr(cfg, "CONTROL_SUBSET_MANIFEST_SHA256", cfg.sha256_file(manifest2))
+    (data_dir2 / "baseline_reproduction.json").unlink()
+    with pytest.raises(FileNotFoundError, match="required P0 artifact missing"):
+        sw.write_candidate_lock(data_dir=data_dir2, repo_root=repo2)
+
+
+def test_write_candidate_lock_accepts_legacy_zero_mde_without_multiplier(tmp_path, monkeypatch):
+    layers = [{"layer": layer, "val_auprc": 0.50} for layer in cfg.ALL_LAYER_IDS]
+    layers[20]["val_auprc"] = 0.95
+    mde = _mde_payload(0.0, candidate_layer=20)
+    mde.pop("multiplier")
+    curve = {
+        "pre_lock_val_only": True,
+        "layers": layers,
+        "candidate_1": {"layer": 20},
+        "p2_L_star": {"layer": 20},
+        "planning_mde": mde,
+        "bootstrap": {},
+    }
+    repo, data_dir = _make_lock_repo(tmp_path, curve)
+    manifest = data_dir / cfg.CONTROL_SUBSET_MANIFEST_FILENAME
+    monkeypatch.setattr(cfg, "CONTROL_SUBSET_MANIFEST_SHA256", cfg.sha256_file(manifest))
+    result = sw.write_candidate_lock(data_dir=data_dir, repo_root=repo)
+    assert result["lock"]["planning_mde"]["multiplier"] == pytest.approx(cfg.MDE_MULTIPLIER)
+    cfg.validate_candidate_lock(result["lock"])
 
 
 def test_write_curve_outputs_strips_private_keys_and_writes_probes(tmp_path):

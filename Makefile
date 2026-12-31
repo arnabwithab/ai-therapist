@@ -186,7 +186,7 @@ phase4-lock: ## Phase 4 P1: write candidate_lock.json + sha256 from val curve ou
 	uv run --group crisis --group phase4 python -m src.crisis.phase4_sweep --mode lock --out-dir $(PHASE4_DATA_DIR) --repo-root $(CURDIR) $(if $(PHASE4_INCLUDE_CANDIDATE_2),--include-candidate-2)
 
 phase4-eval: ## Phase 4 P3: locked_eval (requires committed phase4_lock.sha256; needs crisis vLLM server for fresh layers)
-	uv run --group crisis --group phase4 python -m src.crisis.phase4_eval --records-dir $(PHASE4_RECORDS_DIR) --vllm-url $(CRISIS_VLLM_URL) --vllm-model $(CRISIS_SERVED_MODEL) --hidden-dir $(CRISIS_HIDDEN_DIR)
+	uv run --group crisis --group phase4 python -u -m src.crisis.phase4_eval --records-dir $(PHASE4_RECORDS_DIR) --variants-dir $(PHASE4_VARIANTS_DIR) --vllm-url $(CRISIS_VLLM_URL) --vllm-model $(CRISIS_SERVED_MODEL) --vllm-server-layers $(CRISIS_LAYERS) --hidden-dir $(CRISIS_HIDDEN_DIR)
 
 clean: ## remove build artifacts, caches, chroma index
 	rm -rf __pycache__ .pytest_cache .ruff_cache chroma/

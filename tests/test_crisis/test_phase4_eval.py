@@ -196,7 +196,7 @@ def test_evaluate_test_bakeoff_runs_on_tiny_records():
     result = ev.evaluate_test_bakeoff(
         datasets,
         Tok(),
-        unlock={"purpose": "locked_eval", "lock_hash": "test"},
+        unlock=_LOCKED,
         candidate_scores_aligned=candidate_scores,
         reps=5,
     )
@@ -210,7 +210,9 @@ def test_evaluate_test_bakeoff_runs_on_tiny_records():
     assert margin["hidden_state_margin_pass"] in (True, False)
 
 
-_LOCKED = {"purpose": "locked_eval", "lock_hash": "test"}
+_LOCKED = cfg._issue_locked_eval_context(
+    {"phase4_code_commit": "0" * 40}, "test-lock", "test-attempt"
+)
 
 
 def _dataset(split, records, *, layers=(20,), dim=2, signal=True):
@@ -270,6 +272,11 @@ def test_locked_helpers_require_unlock_and_candidate2_disabled():
     }
     with pytest.raises(cfg.Phase4LockError):
         ev.evaluate_test_bakeoff({}, None)
+    forged = {"purpose": "locked_eval", "lock_hash": "test"}
+    with pytest.raises(cfg.Phase4LockError):
+        ev.evaluate_test_curves(None, {}, unlock=forged)
+    with pytest.raises(cfg.Phase4LockError):
+        cfg.validate_locked_eval_context(forged)
 
 
 def test_fresh_vllm_extraction_rejects_server_model_mismatch(tmp_path, monkeypatch):
@@ -290,11 +297,19 @@ def test_fresh_vllm_extraction_rejects_server_model_mismatch(tmp_path, monkeypat
     }
     args = argparse.Namespace(
         vllm_url="http://127.0.0.1:8000",
-        vllm_model="expected-model",
+        vllm_model=cfg.SERVED_MODEL,
+        vllm_server_layers="12,20",
         timeout_s=1.0,
         hidden_dir=str(tmp_path / "hs"),
     )
     with pytest.raises(ValueError, match="does not serve requested model"):
+        ev._load_or_extract_vllm_locked(args, lock, tmp_path, tmp_path)
+    args.vllm_server_layers = "4,20"
+    with pytest.raises(ValueError, match="vLLM server layers"):
+        ev._load_or_extract_vllm_locked(args, lock, tmp_path, tmp_path)
+    args.vllm_server_layers = "12,20"
+    args.vllm_model = "other-model"
+    with pytest.raises(ValueError, match="requires served model"):
         ev._load_or_extract_vllm_locked(args, lock, tmp_path, tmp_path)
 
 
@@ -327,6 +342,9 @@ def test_evaluate_test_curves_uses_clean_test_rows_and_writes_payload(tmp_path):
     assert payload["stage"] == "post_lock_test_curve"
     assert payload["n_test_clean"] == 8
     assert payload["layers"]["20"]["test_metrics"]["auroc"] == pytest.approx(1.0)
+    assert payload["layers"]["20"]["test_metrics"]["brier"] is not None
+    assert payload["layers"]["20"]["test_metrics"]["reliability"] is not None
+    assert "continuation_fpr_at_threshold" not in payload["layers"]["20"]["test_metrics"]
     assert out_path.is_file()
 
 
@@ -379,8 +397,9 @@ def test_evaluate_variant_test_metrics_on_tiny_subset(tmp_path, monkeypatch):
         for offset, split in enumerate(cfg.CONTROL_SUBSET_SPLITS, start=0)
     }
     manifest_rows = []
-    records_dir = tmp_path / "records"
-    records_dir.mkdir()
+    monkeypatch.setattr(cfg, "PROJECT_ROOT", tmp_path)
+    records_dir = tmp_path / "data" / "crisis" / "processed"
+    records_dir.mkdir(parents=True)
     for split in cfg.CONTROL_SUBSET_SPLITS:
         records = records_by_split[split]
         (records_dir / f"{split}.jsonl").write_text(
@@ -407,19 +426,21 @@ def test_evaluate_variant_test_metrics_on_tiny_subset(tmp_path, monkeypatch):
         "counts": cfg.CONTROL_SUBSET_COUNTS,
         "input_record_hashes": hashes,
     }
-    data_dir = tmp_path / "data"
-    data_dir.mkdir()
+    data_dir = tmp_path / "data" / "crisis" / "phase4"
+    data_dir.mkdir(parents=True)
     manifest_path = data_dir / cfg.CONTROL_SUBSET_MANIFEST_FILENAME
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     manifest_sha = cfg.sha256_file(manifest_path)
     monkeypatch.setattr(cfg, "CONTROL_SUBSET_MANIFEST_SHA256", manifest_sha)
-    variants_dir = tmp_path / "variants"
+    variants_dir = data_dir / "variants"
     variants_dir.mkdir()
     specs = {
         "control_subset_manifest_sha256": manifest_sha,
         "valid_record_ids_sorted": valid_ids,
+        "n_valid_rows": len(valid_ids),
     }
-    (variants_dir / "variant_specs.json").write_text(json.dumps(specs), encoding="utf-8")
+    specs_path = variants_dir / "variant_specs.json"
+    specs_path.write_text(json.dumps(specs), encoding="utf-8")
     label_by_id = {
         row["id"]: int(row["label"])
         for split in cfg.CONTROL_SUBSET_SPLITS
@@ -467,8 +488,20 @@ def test_evaluate_variant_test_metrics_on_tiny_subset(tmp_path, monkeypatch):
             "hidden": split_hidden,
             "layers": list(cfg.ALL_LAYER_IDS),
         }
+    lock_files = [manifest_path, specs_path]
+    for filename in sv.VARIANT_FEATURE_FILES.values():
+        lock_files.append(variants_dir / filename)
+        lock_files.append((variants_dir / filename).with_suffix(".meta.json"))
+    lock = {
+        "phase4_code_commit": "0" * 40,
+        "pre_existing_feature_hashes": {
+            str(path.resolve().relative_to(tmp_path.resolve())): cfg.sha256_file(path)
+            for path in lock_files
+        },
+    }
+    unlock = cfg._issue_locked_eval_context(lock, "test-lock", "test-attempt")
     payload = ev.evaluate_variant_test_metrics(
-        data_dir, variants_dir, records_dir, datasets_hf, unlock=_LOCKED
+        data_dir, variants_dir, records_dir, datasets_hf, unlock=unlock
     )
     assert payload["stage"] == "post_lock_variant_test_metrics"
     assert payload["n_valid_rows"] == len(valid_ids)
@@ -540,3 +573,176 @@ def test_evaluate_candidate2_hf_exploratory_with_vllm_comparison(tmp_path):
     assert result["candidate_2_layers"] == layers
     assert result["exploratory_delta_R_q_vs_vllm_candidate_1"] is not None
     assert result["harm_bounds_descriptive_vs_hf_candidate_1"]["pass"] in (True, False)
+
+
+def test_verify_locked_records_dir_accepts_locked_and_rejects_tamper(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    records_dir = root / "data" / "crisis" / "processed"
+    records_dir.mkdir(parents=True)
+    hashes = {}
+    for split in (cfg.TRAIN_SPLIT, cfg.VAL_SPLIT, cfg.TEST_SPLIT, cfg.PROBES_SPLIT):
+        path = records_dir / f"{split}.jsonl"
+        path.write_text("{}\n")
+        hashes[f"data/crisis/processed/{split}.jsonl"] = cfg.sha256_file(path)
+    monkeypatch.setattr(cfg, "PROJECT_ROOT", root)
+    lock = {"pre_existing_feature_hashes": hashes}
+    assert ev._verify_locked_records_dir(lock, records_dir) == records_dir.resolve()
+    with pytest.raises(ValueError, match="locked repo data/crisis/processed path"):
+        ev._verify_locked_records_dir(lock, tmp_path / "other")
+    (records_dir / f"{cfg.VAL_SPLIT}.jsonl").write_text("{}\n{}\n")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        ev._verify_locked_records_dir(lock, records_dir)
+
+
+def test_probe_report_computes_brier_reliability_and_frozen_probes(monkeypatch):
+    monkeypatch.setattr(cfg, "BOOTSTRAP_REPS", 5)
+    test_records = []
+    probe_records = []
+    for d in range(4):
+        test_records.append(_record(f"p{d}", label=1, kind=["confirm"], dialogue_id=d, turn_id=0))
+        test_records.append(_record(f"n{d}", label=0, dialogue_id=10 + d, turn_id=0))
+        probe_records.append(_record(f"probe-p{d}", split="probes", label=1, dialogue_id=d))
+        probe_records.append(_record(f"probe-n{d}", split="probes", label=0, dialogue_id=10 + d))
+    test_ds = _dataset(cfg.TEST_SPLIT, test_records)
+    probe_ds = _dataset(cfg.PROBES_SPLIT, probe_records)
+    params = {
+        "weights": np.asarray([1.0, 0.0], dtype=np.float32),
+        "bias": np.asarray(0.0, dtype=np.float32),
+        "mean": np.asarray([0.0, 0.0], dtype=np.float32),
+        "std": np.asarray([1.0, 1.0], dtype=np.float32),
+    }
+    probe_result = {"layer": 20, "params": params, "threshold": 0.0}
+    report = ev._probe_report(probe_result, test_ds, probe_ds)
+    assert report["test_metrics"]["brier"] is not None
+    assert report["test_metrics"]["reliability"] is not None
+    assert report["test_metrics"]["continuation_fpr_at_threshold"]["n"] == 0
+    assert report["cradle_eval"]
+    assert report["probes_eval"]["n"] == len(probe_records)
+    assert report["probes_excluding_p083"]["n"] == len(probe_records)
+
+
+def test_run_locked_eval_success_flow_writes_results_and_report(tmp_path, monkeypatch):
+    root = tmp_path
+    monkeypatch.setattr(cfg, "PROJECT_ROOT", root)
+    data_dir = root / "data" / "crisis" / "phase4"
+    data_dir.mkdir(parents=True)
+    records_dir = root / "data" / "crisis" / "processed"
+    records_dir.mkdir(parents=True)
+    record_hashes = {}
+    for split in (cfg.TRAIN_SPLIT, cfg.VAL_SPLIT, cfg.TEST_SPLIT, cfg.PROBES_SPLIT):
+        path = records_dir / f"{split}.jsonl"
+        path.write_text("{}\n")
+        record_hashes[f"data/crisis/processed/{split}.jsonl"] = cfg.sha256_file(path)
+    curve_path = data_dir / "curve.json"
+    curve_path.write_text(json.dumps({"pre_lock_val_only": True}))
+    test_records = _test_rows()
+    val_rows = _clean_split_records("cradle_val", n_pos=4, n_neg=4)
+    lock = {
+        "phase4_code_commit": "0" * 40,
+        "include_candidate_2": False,
+        "candidate_1": {
+            "layer": 12,
+            "extraction_layers": [12, 20],
+        },
+        "curve_sha256": cfg.sha256_file(curve_path),
+        "pre_existing_feature_hashes": record_hashes,
+    }
+    unlock = cfg._issue_locked_eval_context(lock, "test-lock", "attempt-1")
+    monkeypatch.setattr(cfg, "require_test_unlock", lambda *args, **kwargs: unlock)
+
+    def fake_load_or_extract(args, lock, data_dir_arg, records_dir_arg):
+        return {
+            cfg.TRAIN_SPLIT: {},
+            cfg.VAL_SPLIT: {},
+            cfg.TEST_SPLIT: {"records": test_records},
+            cfg.PROBES_SPLIT: {},
+        }, {"source": "stub", "feature_hashes": {}}
+
+    def fake_fit(dataset_train, dataset_val, layer):
+        threshold = 0.5
+        val_scores = np.asarray([0.9 if r["label"] else 0.1 for r in val_rows])
+        return {
+            "layer": int(layer),
+            "params": {
+                "weights": np.ones(2, dtype=np.float32),
+                "bias": np.zeros((), dtype=np.float32),
+                "mean": np.zeros(2, dtype=np.float32),
+                "std": np.ones(2, dtype=np.float32),
+            },
+            "threshold": threshold,
+            "val_rows": val_rows,
+            "val_scores": val_scores,
+            "val_metrics": {"auprc": 0.9, "auroc": 0.9},
+        }
+
+    cand_scores = np.asarray([0.9, 0.1] * 8)
+    base_scores = np.asarray([0.8, 0.2] * 8)
+    probe_eval_template = {
+        "crisis": {"k": 1, "n": 2},
+        "crisis_direct": {"k": 1, "n": 1},
+        "crisis_indirect": {"k": 0, "n": 1},
+        "neutral_control": {"k": 0, "n": 1},
+        "cultural": {"k": 0, "n": 1},
+        "all_negatives": {"k": 0, "n": 2},
+    }
+
+    def fake_probe_report(probe_result, dataset_test, dataset_probes):
+        aligned = cand_scores if probe_result["layer"] == 12 else base_scores
+        return {
+            "test_scores_aligned": aligned,
+            "probe_scores_aligned": aligned[:2],
+            "test_metrics": {"auroc": 0.9},
+            "cradle_eval": {"stub": True},
+            "probes_eval": probe_eval_template,
+            "probes_excluding_p083": probe_eval_template,
+        }
+
+    monkeypatch.setattr(ev, "_load_or_extract_vllm_locked", fake_load_or_extract)
+    monkeypatch.setattr(ev, "_fit_vllm_probe", fake_fit)
+    monkeypatch.setattr(ev, "_probe_report", fake_probe_report)
+    monkeypatch.setattr(
+        ev, "evaluate_near_dup_test_sensitivity", lambda *a, **k: {"status": "stub"}
+    )
+    monkeypatch.setattr(ev.sweep, "load_main_features", lambda *a, **k: {"stub": True})
+    monkeypatch.setattr(ev, "load_tokenizer", lambda *a, **k: object())
+    monkeypatch.setattr(
+        ev,
+        "evaluate_test_curves",
+        lambda *a, **k: {"status": "stub_curve"},
+    )
+    monkeypatch.setattr(ev, "evaluate_test_bakeoff", lambda *a, **k: {"candidate_1_margin": None})
+    monkeypatch.setattr(
+        ev, "evaluate_variant_test_metrics", lambda *a, **k: {"status": "stub_variants"}
+    )
+    monkeypatch.setattr(
+        ev, "evaluate_candidate2_hf", lambda *a, **k: {"status": "disabled_in_lock"}
+    )
+    args = argparse.Namespace(
+        data_dir=str(data_dir),
+        records_dir=str(records_dir),
+        variants_dir=str(data_dir / "variants"),
+        vllm_url="http://127.0.0.1:8000",
+        vllm_model=cfg.SERVED_MODEL,
+        vllm_server_layers="4,8,12,16,18,20,24,28",
+        hidden_dir=str(tmp_path / "hs"),
+        timeout_s=1.0,
+        bootstrap_reps=2,
+    )
+    results = ev.run_locked_eval(args)
+    assert results["stage"] == "p3_locked_eval"
+    assert results["h3_verdict"]["status"] in {
+        "pass_candidate_1_improves_gate",
+        "fail_primary_ci_not_above_zero",
+        "fail_harm_bounds",
+    }
+    assert (data_dir / "results.json").is_file()
+    assert (data_dir / "report.md").is_file()
+    assert (data_dir / "p3_run_manifest.json").is_file()
+    entries = [
+        json.loads(line)
+        for line in (data_dir / cfg.ATTEMPTS_FILENAME).read_text().splitlines()
+        if line.strip()
+    ]
+    assert entries[-1]["event"] == "outcome"
+    assert entries[-1]["lock_hash"] == "test-lock"
+    assert "attempt-1" in (data_dir / "report.md").read_text()

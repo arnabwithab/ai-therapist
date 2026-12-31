@@ -43,8 +43,14 @@ def _lock_payload(config_path, code_commit, feature_hashes):
             "controls": list(cfg.CONTROL_MODEL_NAMES),
             "near_duplicate": {
                 "word_ngram": cfg.NEAR_DUP_WORD_NGRAM,
+                "word_normalization": cfg.NEAR_DUP_WORD_NORMALIZATION,
+                "word_match_rule": cfg.NEAR_DUP_WORD_MATCH_RULE,
+                "embedding_model": cfg.NEAR_DUP_EMBED_MODEL,
                 "embedding_revision": cfg.NEAR_DUP_EMBED_REVISION,
+                "embedding_normalized": cfg.NEAR_DUP_EMBED_NORMALIZED,
                 "cosine_threshold": cfg.NEAR_DUP_COSINE_THRESHOLD,
+                "reference_splits": list(cfg.NEAR_DUP_REFERENCE_SPLITS),
+                "text_mode": cfg.NEAR_DUP_TEXT_MODE,
             },
             "control_subset": {
                 "manifest_sha256": cfg.CONTROL_SUBSET_MANIFEST_SHA256,
@@ -411,3 +417,14 @@ def test_verify_candidate_lock_requires_hash_sidecar(tmp_path):
     hash_path.unlink()
     with pytest.raises(cfg.Phase4LockError, match="hash sidecar missing"):
         cfg.verify_candidate_lock(data_dir=data_dir, repo_root=repo, config_path=config_path)
+
+
+def test_verify_candidate_lock_ignores_untracked_root_hash_with_committed_lock(tmp_path):
+    repo, data_dir, lock_path, _hash_path, config_path = _make_committed_lock(tmp_path)
+    (repo / cfg.TRACKED_LOCK_HASH_REL).write_text(
+        f"{cfg.sha256_file(lock_path)}  {cfg.CANDIDATE_LOCK_FILENAME}\n"
+    )
+    _lock, lock_hash = cfg.verify_candidate_lock(
+        data_dir=data_dir, repo_root=repo, config_path=config_path
+    )
+    assert lock_hash == cfg.sha256_file(lock_path)

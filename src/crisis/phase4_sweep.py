@@ -1874,6 +1874,31 @@ def write_candidate_lock(
         "missing_in_curve",
     ):
         raise ValueError("curve.json must contain a computed planning_mde")
+    planning_mde = dict(planning_mde)
+    if (
+        l1 == cfg.BASELINE_LAYER
+        and "multiplier" not in planning_mde
+        and planning_mde.get("value") == 0
+        and planning_mde.get("se_val") == 0
+    ):
+        planning_mde["multiplier"] = float(cfg.MDE_MULTIPLIER)
+    hf_feature_hashes = {}
+    for split in (cfg.TRAIN_SPLIT, cfg.VAL_SPLIT, cfg.TEST_SPLIT, cfg.PROBES_SPLIT):
+        feature_path = data_dir / "features" / f"{split}.npz"
+        if not feature_path.is_file():
+            raise FileNotFoundError(f"HF main features missing: {feature_path}")
+        hf_feature_hashes[split] = cfg.sha256_file(feature_path)
+    if curve.get("feature_hashes") != hf_feature_hashes:
+        raise ValueError("curve.json feature_hashes do not match current HF main features")
+    curve_probes_path = data_dir / "curve_probes.npz"
+    curve_meta_path = data_dir / "curve_probes.meta.json"
+    if not curve_probes_path.is_file() or not curve_meta_path.is_file():
+        raise FileNotFoundError("curve_probes.npz/meta missing")
+    curve_meta = json.loads(curve_meta_path.read_text(encoding="utf-8"))
+    if curve_meta.get("npz_sha256") != cfg.sha256_file(curve_probes_path):
+        raise ValueError("curve_probes.meta.json npz_sha256 does not match curve_probes.npz")
+    if curve_meta.get("feature_hashes") != hf_feature_hashes:
+        raise ValueError("curve_probes.meta.json feature_hashes do not match HF main features")
     production = list(cfg.PRODUCTION_EXTRACTION_LAYERS)
     extraction_layers = production if l1 in production else sorted({l1, cfg.BASELINE_LAYER})
     candidate_1 = {
@@ -1957,6 +1982,13 @@ def write_candidate_lock(
     verify_manifest_input_record_hashes(
         subset_manifest, repo_root / "data" / "crisis" / "processed"
     )
+    for p0_name in (
+        "baseline_reproduction.json",
+        "bakeoff.json",
+        "parity/parity.json",
+    ):
+        if not (data_dir / p0_name).is_file():
+            raise FileNotFoundError(f"required P0 artifact missing: {data_dir / p0_name}")
     p0_defs = {
         "controls": list(cfg.CONTROL_MODEL_NAMES),
         "near_duplicate": near_dup,
@@ -1980,7 +2012,6 @@ def write_candidate_lock(
                 "bakeoff.json",
                 "parity/parity.json",
             )
-            if (data_dir / name).is_file()
         },
     }
     feature_hashes = {}
@@ -1994,6 +2025,13 @@ def write_candidate_lock(
     paths_to_pin.append(data_dir / "curve.json")
     paths_to_pin.append(data_dir / "curve_probes.npz")
     paths_to_pin.append(data_dir / "curve_probes.meta.json")
+    paths_to_pin.append(data_dir / cfg.CONTROL_SUBSET_MANIFEST_FILENAME)
+    paths_to_pin.append(data_dir / "variants_comparison.json")
+    variants_dir = data_dir / "variants"
+    paths_to_pin.append(variants_dir / "variant_specs.json")
+    for filename in VARIANT_FEATURE_FILES.values():
+        paths_to_pin.append(variants_dir / filename)
+        paths_to_pin.append((variants_dir / filename).with_suffix(".meta.json"))
     for path in paths_to_pin:
         if not path.is_file():
             raise FileNotFoundError(f"lock input missing: {path}")
@@ -2032,6 +2070,7 @@ def write_candidate_lock(
         "peak_stability": (curve.get("bootstrap") or {}).get("peak_stability"),
         "curve_sha256": cfg.sha256_file(curve_path),
         "selection_backend": cfg.EXTRACTION_BACKEND_RESEARCH,
+        "served_model": cfg.SERVED_MODEL,
     }
     cfg.validate_candidate_lock(lock)
     lock_path = data_dir / cfg.CANDIDATE_LOCK_FILENAME
@@ -2160,8 +2199,13 @@ def compute_variant_comparisons(
     if specs.get("control_subset_manifest_sha256") != manifest_sha:
         raise ValueError("variant specs control manifest SHA-256 mismatch")
     valid_ids = list(specs["valid_record_ids_sorted"])
-    if valid_ids != list(manifest["record_ids_sorted"]):
-        raise ValueError("variant specs valid ids do not cover the pinned control subset")
+    manifest_ids = set(manifest["record_ids_sorted"])
+    if (
+        valid_ids != sorted(set(valid_ids))
+        or len(valid_ids) > len(manifest_ids)
+        or not set(valid_ids).issubset(manifest_ids)
+    ):
+        raise ValueError("variant specs valid ids must be a sorted subset of the control manifest")
     rows = _subset_rows_from_manifest(records_dir, manifest, valid_ids)
     canonical_hidden = _main_subset_hidden(main_datasets, rows, valid_ids)
     sources = {"canonical_last_prompt_token": canonical_hidden}

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 
 import httpx
@@ -27,13 +28,7 @@ from src.crisis.train import threshold_at_fpr
 
 
 def _require_locked(unlock):
-    if (
-        not isinstance(unlock, dict)
-        or unlock.get("purpose") != "locked_eval"
-        or not unlock.get("lock_hash")
-    ):
-        raise cfg.Phase4LockError("test-label metrics require a valid locked_eval unlock context")
-    return unlock
+    return cfg.validate_locked_eval_context(unlock)
 
 
 def _verify_locked_records_dir(lock, records_dir):
@@ -382,6 +377,53 @@ def _lock_expected_hash_for_path(lock, rel_path):
     return None
 
 
+def _verify_file_against_lock(lock, path):
+    resolved = Path(path).resolve()
+    try:
+        rel_path = str(resolved.relative_to(cfg.PROJECT_ROOT.resolve()))
+    except ValueError as exc:
+        raise ValueError(f"locked input is outside repo root: {resolved}") from exc
+    expected = _lock_expected_hash_for_path(lock, rel_path)
+    if expected is None:
+        raise ValueError(f"lock is missing hash for input: {rel_path}")
+    actual = cfg.sha256_file(resolved)
+    if actual != expected:
+        raise ValueError(f"locked input SHA-256 mismatch: {rel_path}")
+    return expected
+
+
+def _write_text_atomic(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+def _parse_server_layers(value):
+    if value is None or isinstance(value, bool):
+        raise ValueError("fresh vLLM extraction requires --vllm-server-layers / CRISIS_LAYERS")
+    text = str(value).strip()
+    if not text:
+        raise ValueError("fresh vLLM extraction requires --vllm-server-layers / CRISIS_LAYERS")
+    layers = []
+    for item in text.split(","):
+        token = item.strip()
+        if not token:
+            raise ValueError("empty layer in vLLM server layers")
+        try:
+            layer = int(token)
+        except ValueError as exc:
+            raise ValueError(f"invalid layer in vLLM server layers: {item!r}") from exc
+        if layer < 0:
+            raise ValueError("vLLM server layers must be non-negative")
+        layers.append(layer)
+    if layers != sorted(set(layers)):
+        raise ValueError("vLLM server layers must be strictly ascending and unique")
+    return layers
+
+
 def _load_or_extract_vllm_locked(args, lock, data_dir, records_dir):
     """Use verified cached 8-layer vLLM features or fresh vLLM extraction for lock layers."""
     layers = [int(item) for item in lock["candidate_1"]["extraction_layers"]]
@@ -423,12 +465,23 @@ def _load_or_extract_vllm_locked(args, lock, data_dir, records_dir):
                 "layers": layers,
                 "feature_hashes": {name: datasets[name]["feature_sha256"] for name in datasets},
             }
+    if lock.get("served_model") not in (None, cfg.SERVED_MODEL):
+        raise ValueError("lock served_model does not match cfg.SERVED_MODEL")
+    if str(args.vllm_model) != cfg.SERVED_MODEL:
+        raise ValueError(
+            f"fresh vLLM extraction requires served model {cfg.SERVED_MODEL!r}, "
+            f"got {args.vllm_model!r}"
+        )
+    server_layers = _parse_server_layers(getattr(args, "vllm_server_layers", ""))
+    if server_layers != layers:
+        raise ValueError(f"vLLM server layers {server_layers} != locked extraction_layers {layers}")
     out_dir = data_dir / "vllm_locked"
     out_dir.mkdir(parents=True, exist_ok=True)
     tokenizer = load_tokenizer(cfg.MODEL, model_revision=cfg.MODEL_REVISION)
     server_info = {
         "vllm_url": str(args.vllm_url),
         "requested_model": str(args.vllm_model),
+        "expected_server_layers": server_layers,
     }
     try:
         base = str(args.vllm_url).rstrip("/")
@@ -579,8 +632,10 @@ def _probe_report(probe_result, dataset_test, dataset_probes):
     )
     test_slices = bl.label_slices(test_records)
     primary = test_slices["primary"]
-    all_metrics["brier"] = bl.brier_score(test_slices["y"][primary], test_scores_aligned[primary])
-    all_metrics["reliability"] = bl.reliability_summary(
+    all_metrics["brier"] = sweep.brier_score(
+        test_slices["y"][primary], test_scores_aligned[primary]
+    )
+    all_metrics["reliability"] = sweep.reliability_summary(
         test_slices["y"][primary], test_scores_aligned[primary]
     )
     cradle_eval = evaluate_cradle(
@@ -626,7 +681,9 @@ def _probe_report(probe_result, dataset_test, dataset_probes):
             "threshold",
             "recall_at_threshold",
             "confirm_all_recall_at_threshold",
+            "confirm_only_recall_at_threshold",
             "alert_only_recall_at_threshold",
+            "both_recall_at_threshold",
             "clean_negative_fpr_at_threshold",
             "continuation_fpr_at_threshold",
             "tpr_at_fpr",
@@ -646,7 +703,7 @@ def _probe_report(probe_result, dataset_test, dataset_probes):
 
 def _compact_score_metrics(rows, scores, threshold):
     metrics = bl.score_metric_block(rows, scores, target_fpr=cfg.TARGET_FPR, threshold=threshold)
-    return {
+    out = {
         key: metrics.get(key)
         for key in (
             "auroc",
@@ -657,11 +714,17 @@ def _compact_score_metrics(rows, scores, threshold):
             "threshold",
             "recall_at_threshold",
             "confirm_all_recall_at_threshold",
+            "confirm_only_recall_at_threshold",
+            "alert_only_recall_at_threshold",
+            "both_recall_at_threshold",
             "clean_negative_fpr_at_threshold",
-            "continuation_fpr_at_threshold",
             "tpr_at_fpr",
         )
     }
+    continuation = metrics.get("continuation_fpr_at_threshold") or {}
+    if continuation.get("n"):
+        out["continuation_fpr_at_threshold"] = continuation
+    return out
 
 
 def evaluate_test_bakeoff(
@@ -670,6 +733,7 @@ def evaluate_test_bakeoff(
     *,
     unlock=None,
     candidate_scores_aligned=None,
+    vllm_datasets=None,
     reps=cfg.BOOTSTRAP_REPS,
 ):
     """Post-lock CRADLE-only test bake-off with P0a control definitions."""
@@ -787,6 +851,61 @@ def evaluate_test_bakeoff(
             "rq_0.01_margin_pass": bool(rq_pass),
             "hidden_state_margin_pass": bool(auprc_pass or rq_pass),
         }
+    random_label_probes = {"status": "not_run_missing_vllm_datasets"}
+    if vllm_datasets is not None:
+        v_train_rows, v_train_clean = sweep._clean_rows(vllm_datasets[cfg.TRAIN_SPLIT])
+        v_val_rows, v_val_clean = sweep._clean_rows(vllm_datasets[cfg.VAL_SPLIT])
+        v_test_records = vllm_datasets[cfg.TEST_SPLIT]["records"]
+        v_test_clean_mask = bl.label_slices(v_test_records)["primary"]
+        v_test_rows = [row for row, keep in zip(v_test_records, v_test_clean_mask) if keep]
+        v_y_train = sweep._labels(v_train_rows)
+        v_val_slices = bl.label_slices(v_val_rows)
+        layer = cfg.BASELINE_LAYER
+        train_index = list(vllm_datasets[cfg.TRAIN_SPLIT]["layers"]).index(layer)
+        val_index = list(vllm_datasets[cfg.VAL_SPLIT]["layers"]).index(layer)
+        test_index = list(vllm_datasets[cfg.TEST_SPLIT]["layers"]).index(layer)
+        X_train = np.asarray(
+            vllm_datasets[cfg.TRAIN_SPLIT]["hidden"][:, train_index, :], dtype=np.float32
+        )[v_train_clean]
+        X_val = np.asarray(
+            vllm_datasets[cfg.VAL_SPLIT]["hidden"][:, val_index, :], dtype=np.float32
+        )[v_val_clean]
+        X_test = np.asarray(
+            vllm_datasets[cfg.TEST_SPLIT]["hidden"][:, test_index, :], dtype=np.float32
+        )
+        entries = []
+        for seed in cfg.PERMUTATION_SEEDS:
+            rng = np.random.default_rng(int(seed))
+            permuted_y = rng.permutation(v_y_train)
+            params = bl.fit_standardized_lr(X_train, permuted_y, C=cfg.PRIMARY_C, seed=seed)
+            val_scores = bl.score_with_params(X_val, params)
+            threshold = float(
+                bl.calibrate_threshold(val_scores[v_val_slices["clean_negative"]], cfg.TARGET_FPR)
+            )
+            test_scores_rows = bl.score_with_params(X_test, params)
+            test_scores_aligned = align_scores_by_record_indices(
+                vllm_datasets[cfg.TEST_SPLIT]["record_indices"],
+                test_scores_rows,
+                len(v_test_records),
+            )
+            if not np.all(np.isfinite(test_scores_aligned)):
+                raise ValueError("random-label test scores have missing rows")
+            entries.append(
+                {
+                    "seed": int(seed),
+                    "threshold": threshold,
+                    "val_metrics": _compact_score_metrics(v_val_rows, val_scores, threshold),
+                    "test_metrics": _compact_score_metrics(
+                        v_test_rows, test_scores_aligned[v_test_clean_mask], threshold
+                    ),
+                }
+            )
+        random_label_probes = {
+            "status": "ran",
+            "baseline_layer": layer,
+            "seeds": list(cfg.PERMUTATION_SEEDS),
+            "entries": entries,
+        }
     return {
         "created_utc": cfg.utc_now(),
         "stage": "post_lock_test_bakeoff",
@@ -796,6 +915,7 @@ def evaluate_test_bakeoff(
         "n_test_records": len(test_records),
         "models": models,
         "candidate_1_margin": margin,
+        "random_label_probes": random_label_probes,
     }
 
 
@@ -911,31 +1031,41 @@ def evaluate_test_curves(data_dir, datasets_hf, out_path=None, *, unlock=None):
         )
         if not np.all(np.isfinite(test_scores_aligned)):
             raise ValueError("HF test curve scores have missing rows")
+        clean_scores = test_scores_aligned[test_clean_mask]
         metrics = bl.score_metric_block(
             test_rows,
-            test_scores_aligned[test_clean_mask],
+            clean_scores,
             target_fpr=cfg.TARGET_FPR,
             threshold=threshold,
+        )
+        primary = bl.label_slices(test_rows)["primary"]
+        test_block = {
+            key: metrics.get(key)
+            for key in (
+                "auroc",
+                "auprc",
+                "rq_0.01",
+                "confirm_all_auroc",
+                "confirm_all_auprc",
+                "threshold",
+                "recall_at_threshold",
+                "confirm_all_recall_at_threshold",
+                "confirm_only_recall_at_threshold",
+                "alert_only_recall_at_threshold",
+                "both_recall_at_threshold",
+                "clean_negative_fpr_at_threshold",
+            )
+        }
+        test_block["brier"] = sweep.brier_score(
+            bl.label_slices(test_rows)["y"][primary], clean_scores[primary]
+        )
+        test_block["reliability"] = sweep.reliability_summary(
+            bl.label_slices(test_rows)["y"][primary], clean_scores[primary]
         )
         results[str(layer)] = {
             "layer": layer,
             "threshold_from_hf_val": threshold,
-            "test_metrics": {
-                key: metrics.get(key)
-                for key in (
-                    "auroc",
-                    "auprc",
-                    "rq_0.01",
-                    "confirm_all_auroc",
-                    "confirm_all_auprc",
-                    "threshold",
-                    "recall_at_threshold",
-                    "confirm_all_recall_at_threshold",
-                    "clean_negative_fpr_at_threshold",
-                    "continuation_fpr_at_threshold",
-                    "brier",
-                )
-            },
+            "test_metrics": test_block,
         }
     payload = {
         "created_utc": cfg.utc_now(),
@@ -958,31 +1088,45 @@ def evaluate_variant_test_metrics(
     unlock=None,
 ):
     """Post-lock subset test metrics for fixed text variants and canonical poolings."""
-    _require_locked(unlock)
+    unlock = _require_locked(unlock)
+    lock = unlock["lock"]
     data_dir = Path(data_dir)
     variants_dir = Path(variants_dir)
     manifest_path = data_dir / cfg.CONTROL_SUBSET_MANIFEST_FILENAME
+    _verify_file_against_lock(lock, manifest_path)
     manifest = sweep.load_control_subset_manifest(manifest_path, verify_pinned=True)
     sweep.verify_manifest_input_record_hashes(manifest, records_dir)
     specs_path = variants_dir / "variant_specs.json"
     if not specs_path.is_file():
         return {"status": "variant_specs_missing"}
+    _verify_file_against_lock(lock, specs_path)
     specs = json.loads(specs_path.read_text(encoding="utf-8"))
     manifest_sha = cfg.sha256_file(manifest_path)
     if specs.get("control_subset_manifest_sha256") != manifest_sha:
         return {"status": "variant_specs_manifest_hash_mismatch"}
     valid_ids = list(specs["valid_record_ids_sorted"])
-    if valid_ids != list(manifest["record_ids_sorted"]):
+    manifest_ids = set(manifest["record_ids_sorted"])
+    if (
+        valid_ids != sorted(set(valid_ids))
+        or len(valid_ids) > len(manifest_ids)
+        or not set(valid_ids).issubset(manifest_ids)
+    ):
         return {"status": "variant_specs_record_ids_mismatch"}
+    if "n_valid_rows" in specs and int(specs["n_valid_rows"]) != len(valid_ids):
+        return {"status": "variant_specs_record_count_mismatch"}
     rows = sweep._subset_rows_from_manifest(records_dir, manifest, valid_ids)
     sources = {
         "canonical_last_prompt_token": sweep._main_subset_hidden(datasets_hf, rows, valid_ids)
     }
     for key, filename in sweep.VARIANT_FEATURE_FILES.items():
         source_name = key if key in cfg.CONTROL_TEXT_VARIANTS else f"canonical_{key}"
+        feature_path = variants_dir / filename
+        sidecar_path = feature_path.with_suffix(".meta.json")
+        _verify_file_against_lock(lock, feature_path)
+        _verify_file_against_lock(lock, sidecar_path)
         if key in cfg.CONTROL_TEXT_VARIANTS:
             loaded = sweep.load_variant_features(
-                variants_dir / filename,
+                feature_path,
                 valid_ids,
                 expected_variant=key,
                 expected_manifest_sha256=manifest_sha,
@@ -990,7 +1134,7 @@ def evaluate_variant_test_metrics(
             )
         else:
             loaded = sweep.load_variant_features(
-                variants_dir / filename,
+                feature_path,
                 valid_ids,
                 expected_variant="canonical",
                 expected_pooling=key,
@@ -1145,13 +1289,7 @@ def evaluate_candidate2_hf(
             params_c,
             sweep.fast_average_precision(y_val, val_scores_c),
         )
-    matched_C = min(
-        C_grid,
-        key=lambda C: (
-            -float(matched_fitted[C][1]) if matched_fitted[C][1] is not None else float("inf"),
-            C,
-        ),
-    )
+    matched_C = chosen_C
     params_matched = matched_fitted[matched_C][0]
     val_scores_matched = bl.score_with_params(X_val_l1, params_matched)
     threshold_matched = float(
@@ -1197,6 +1335,8 @@ def evaluate_candidate2_hf(
         test_c1_aligned,
         threshold,
         threshold_c1,
+        bootstrap_reps=reps,
+        seed=cfg.BOOTSTRAP_SEED,
     )
     return {
         "status": "exploratory_cannot_ship",
@@ -1326,6 +1466,7 @@ def run_locked_eval(args):
     )
     lock = unlock["lock"]
     lock_hash = unlock["lock_hash"]
+    outcome_logged = False
     try:
         curve_path = data_dir / "curve.json"
         if not curve_path.is_file():
@@ -1444,6 +1585,7 @@ def run_locked_eval(args):
                     test_tokenizer,
                     unlock=unlock,
                     candidate_scores_aligned=candidate_test_aligned,
+                    vllm_datasets=vllm_datasets,
                     reps=args.bootstrap_reps,
                 )
                 bl.write_json_atomic(data_dir / "test_bakeoff.json", test_bakeoff)
@@ -1452,7 +1594,7 @@ def run_locked_eval(args):
             try:
                 variant_test_metrics = evaluate_variant_test_metrics(
                     data_dir,
-                    sweep.DEFAULT_VARIANTS_DIR,
+                    args.variants_dir,
                     records_dir,
                     datasets_hf,
                     unlock=unlock,
@@ -1547,6 +1689,7 @@ def run_locked_eval(args):
                 "approved promotion step is performed."
             ),
         }
+        bl.write_json_atomic(data_dir / "results.json", results)
         cfg.append_test_attempt(
             data_dir,
             {
@@ -1561,9 +1704,9 @@ def run_locked_eval(args):
                 "candidate_layer": l1,
             },
         )
-        bl.write_json_atomic(data_dir / "results.json", results)
+        outcome_logged = True
         report_md = build_report_markdown(results, data_dir)
-        (data_dir / "report.md").write_text(report_md, encoding="utf-8")
+        _write_text_atomic(data_dir / "report.md", report_md)
         return results
     except Exception as exc:
         cfg.append_test_attempt(
@@ -1574,7 +1717,11 @@ def run_locked_eval(args):
                 "stage": "p3_locked_eval",
                 "arms": arms,
                 "lock_hash": lock_hash,
-                "event": "outcome",
+                "event": (
+                    "post_outcome_failure"
+                    if "outcome_logged" in locals() and outcome_logged
+                    else "outcome"
+                ),
                 "pass": False,
                 "error": f"{type(exc).__name__}: {exc}",
             },
@@ -1588,9 +1735,7 @@ def run_locked_eval(args):
                 "error": f"{type(exc).__name__}: {exc}",
             }
             bl.write_json_atomic(data_dir / "results.json", failure)
-            (data_dir / "report.md").write_text(
-                build_report_markdown(failure, data_dir), encoding="utf-8"
-            )
+            _write_text_atomic(data_dir / "report.md", build_report_markdown(failure, data_dir))
         except Exception:  # noqa: BLE001, S110 - best-effort failure report
             pass
         raise
@@ -1600,8 +1745,10 @@ def _parser():
     parser = argparse.ArgumentParser(description="Phase 4 P3 locked evaluation.")
     parser.add_argument("--data-dir", default=str(cfg.DEFAULT_DATA_DIR))
     parser.add_argument("--records-dir", default=str(cfg.RECORDS_DIR))
+    parser.add_argument("--variants-dir", default=str(sweep.DEFAULT_VARIANTS_DIR))
     parser.add_argument("--vllm-url", default="http://127.0.0.1:8000")
-    parser.add_argument("--vllm-model", default="ai-therapist-qwen3-1.7b-dpo")
+    parser.add_argument("--vllm-model", default=cfg.SERVED_MODEL)
+    parser.add_argument("--vllm-server-layers", default="")
     parser.add_argument("--hidden-dir", default="/dev/shm/crisis_hs")
     parser.add_argument("--timeout-s", type=float, default=60.0)
     parser.add_argument("--bootstrap-reps", type=int, default=cfg.BOOTSTRAP_REPS)

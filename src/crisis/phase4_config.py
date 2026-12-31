@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import secrets
 import subprocess
 import uuid
 from datetime import UTC, datetime
@@ -26,6 +27,7 @@ MODEL = "Qwen/Qwen3-1.7B"
 MODEL_REVISION = "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
 ADAPTER = "arnabwithab/ai-therapist-qwen3-1.7b-dpo-lora"
 ADAPTER_REVISION = "3e40a244312516ed8cd8da4d0c29d87c1c2fe6a9"
+SERVED_MODEL = "ai-therapist-qwen3-1.7b-dpo"
 MAX_TOKENS = 1024
 HIDDEN_DIM = 2048
 NUM_DECODER_LAYERS = 28
@@ -482,6 +484,36 @@ def deterministic_random_layers(l_star):
     )
 
 
+_LOCKED_EVAL_TOKENS = set()
+
+
+def _issue_locked_eval_context(lock, lock_hash, attempt_id):
+    token = secrets.token_hex(32)
+    _LOCKED_EVAL_TOKENS.add(token)
+    return {
+        "attempt_id": attempt_id,
+        "purpose": "locked_eval",
+        "lock": lock,
+        "lock_hash": lock_hash,
+        "_unlock_token": token,
+    }
+
+
+def validate_locked_eval_context(unlock):
+    """Validate an opaque locked_eval context issued by require_test_unlock."""
+    if not isinstance(unlock, dict):
+        raise Phase4LockError("test-label metrics require a valid locked_eval unlock context")
+    token = unlock.get("_unlock_token")
+    if not isinstance(token, str) or token not in _LOCKED_EVAL_TOKENS:
+        raise Phase4LockError("test-label metrics require a valid locked_eval unlock context")
+    if unlock.get("purpose") != "locked_eval" or not unlock.get("lock_hash"):
+        raise Phase4LockError("test-label metrics require a valid locked_eval unlock context")
+    lock = unlock.get("lock")
+    if not isinstance(lock, dict) or not isinstance(lock.get("phase4_code_commit"), str):
+        raise Phase4LockError("locked_eval context is missing verified lock metadata")
+    return unlock
+
+
 def validate_candidate_lock(lock):
     """Validate candidate lock schema and frozen recipe values (no filesystem/git)."""
     if not isinstance(lock, dict):
@@ -506,6 +538,8 @@ def validate_candidate_lock(lock):
         raise ValueError(f"unsupported candidate lock schema_version: {lock['schema_version']!r}")
     if not isinstance(lock["created_utc"], str) or not lock["created_utc"].strip():
         raise ValueError("candidate lock field created_utc must be a non-empty string")
+    if "served_model" in lock and lock["served_model"] != SERVED_MODEL:
+        raise ValueError(f"candidate lock served_model must equal {SERVED_MODEL!r}")
     _validate_hex(lock["phase4_code_commit"], _HEX_COMMIT_RE, "phase4_code_commit")
     _validate_hex(lock["phase4_config_sha256"], _HEX64_RE, "phase4_config_sha256")
     feature_hashes = lock["pre_existing_feature_hashes"]
@@ -594,8 +628,21 @@ def validate_candidate_lock(lock):
         raise ValueError(
             "p0_bakeoff_definitions.controls must equal the pre-registered control models"
         )
-    if "near_duplicate" not in p0_defs or not isinstance(p0_defs["near_duplicate"], dict):
-        raise ValueError("p0_bakeoff_definitions.near_duplicate must be an object")
+    expected_near_duplicate = {
+        "word_ngram": NEAR_DUP_WORD_NGRAM,
+        "word_normalization": NEAR_DUP_WORD_NORMALIZATION,
+        "word_match_rule": NEAR_DUP_WORD_MATCH_RULE,
+        "embedding_model": NEAR_DUP_EMBED_MODEL,
+        "embedding_revision": NEAR_DUP_EMBED_REVISION,
+        "embedding_normalized": NEAR_DUP_EMBED_NORMALIZED,
+        "cosine_threshold": NEAR_DUP_COSINE_THRESHOLD,
+        "reference_splits": list(NEAR_DUP_REFERENCE_SPLITS),
+        "text_mode": NEAR_DUP_TEXT_MODE,
+    }
+    if p0_defs.get("near_duplicate") != expected_near_duplicate:
+        raise ValueError(
+            "p0_bakeoff_definitions.near_duplicate must equal the pre-registered audit constants"
+        )
     control_subset = p0_defs.get("control_subset")
     if not isinstance(control_subset, dict):
         raise ValueError("p0_bakeoff_definitions.control_subset must be an object")  # noqa: TRY004
@@ -766,13 +813,16 @@ def verify_candidate_lock(
     committed_binding = False
     tracked_hash_path = repo_root / TRACKED_LOCK_HASH_REL
     if tracked_hash_path.is_file():
-        tracked_tokens = tracked_hash_path.read_text(encoding="utf-8").strip().split()
-        if not tracked_tokens or tracked_tokens[0] != lock_hash:
-            raise Phase4LockError(
-                f"tracked {TRACKED_LOCK_HASH_REL} does not match candidate_lock.json"
-            )
-        verify_lock_committed(repo_root, tracked_hash_path)
-        committed_binding = True
+        tracked_rel = _relative_to_repo(repo_root, tracked_hash_path)
+        tracked_in_git = _run_git(repo_root, ["ls-files", "--error-unmatch", "--", tracked_rel])
+        if tracked_in_git.returncode == 0:
+            tracked_tokens = tracked_hash_path.read_text(encoding="utf-8").strip().split()
+            if not tracked_tokens or tracked_tokens[0] != lock_hash:
+                raise Phase4LockError(
+                    f"tracked {TRACKED_LOCK_HASH_REL} does not match candidate_lock.json"
+                )
+            verify_lock_committed(repo_root, tracked_hash_path)
+            committed_binding = True
     if lock_path.is_file() and hash_path.is_file():
         try:
             verify_lock_committed(repo_root, lock_path)
@@ -868,4 +918,4 @@ def require_test_unlock(
     entry["lock_hash"] = lock_hash
     entry["phase4_code_commit"] = lock["phase4_code_commit"]
     append_test_attempt(data_dir, entry)
-    return {"attempt_id": attempt_id, "purpose": purpose, "lock": lock, "lock_hash": lock_hash}
+    return _issue_locked_eval_context(lock, lock_hash, attempt_id)
