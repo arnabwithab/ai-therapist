@@ -143,6 +143,7 @@ model-server-crisis: ## F029: single-load DPO model server on :8000 with online 
 
 
 PHASE4_DATA_DIR ?= data/crisis/phase4
+PHASE4_WORKERS ?= 4
 PHASE4_FEATURES_DIR ?= $(PHASE4_DATA_DIR)/features
 PHASE4_VARIANTS_DIR ?= $(PHASE4_DATA_DIR)/variants
 PHASE4_VLLM_FEATURES_DIR ?= $(PHASE4_DATA_DIR)/vllm_features
@@ -176,10 +177,10 @@ phase4-parity: ## Phase 4 P0b: HF/PEFT vs vLLM parity gate (PHASE4_PARITY_STAGE=
 	uv run --group crisis --group phase4 python -m src.crisis.phase4_extract --mode parity --stage $(PHASE4_PARITY_STAGE) --records-dir $(PHASE4_RECORDS_DIR) --out-dir $(PHASE4_PARITY_DIR) --vllm-url $(CRISIS_VLLM_URL) --vllm-model $(CRISIS_SERVED_MODEL) --hidden-dir $(CRISIS_HIDDEN_DIR) --probe-artifact eval/crisis_probe/probe.npz
 
 phase4-variants: ## Phase 4 P1: extract text-variant + canonical pooling features on fixed control subset
-	uv run --group crisis --group phase4 python -m src.crisis.phase4_sweep --mode variants --records-dir $(PHASE4_RECORDS_DIR) --out-dir $(PHASE4_DATA_DIR) --variants-dir $(PHASE4_VARIANTS_DIR) --max-tokens 1024 --batch-size $(HF_BATCH_SIZE) --max-padded-tokens $(HF_MAX_PADDED_TOKENS_PER_BATCH) $(if $(PHASE4_LIMIT),--limit $(PHASE4_LIMIT))
+	uv run --group crisis --group phase4 python -u -m src.crisis.phase4_sweep --mode variants --records-dir $(PHASE4_RECORDS_DIR) --out-dir $(PHASE4_DATA_DIR) --variants-dir $(PHASE4_VARIANTS_DIR) --max-tokens 1024 --batch-size $(HF_BATCH_SIZE) --max-padded-tokens $(HF_MAX_PADDED_TOKENS_PER_BATCH) $(if $(PHASE4_LIMIT),--limit $(PHASE4_LIMIT)) $(if $(filter 0,$(PHASE4_RESUME)),--no-resume)
 
 phase4-sweep: ## Phase 4 P1: val-only layer curve, controls, bootstrap, variants, write curve.json/md
-	uv run --group crisis --group phase4 python -m src.crisis.phase4_sweep --mode sweep --records-dir $(PHASE4_RECORDS_DIR) --out-dir $(PHASE4_DATA_DIR) --variants-dir $(PHASE4_VARIANTS_DIR) --bootstrap-reps $(BOOTSTRAP_REPS) $(if $(PHASE4_SKIP_CV),--skip-cv) $(if $(PHASE4_SKIP_MLP),--skip-mlp) $(if $(PHASE4_SKIP_PERMUTATIONS),--skip-permutations) $(if $(PHASE4_SKIP_VARIANTS),--skip-variants)
+	uv run --group crisis --group phase4 python -u -m src.crisis.phase4_sweep --mode sweep --records-dir $(PHASE4_RECORDS_DIR) --out-dir $(PHASE4_DATA_DIR) --variants-dir $(PHASE4_VARIANTS_DIR) --workers $(PHASE4_WORKERS) --bootstrap-reps $(BOOTSTRAP_REPS) $(if $(PHASE4_SKIP_CV),--skip-cv) $(if $(PHASE4_SKIP_MLP),--skip-mlp) $(if $(PHASE4_SKIP_PERMUTATIONS),--skip-permutations) $(if $(PHASE4_SKIP_VARIANTS),--skip-variants)
 
 phase4-lock: ## Phase 4 P1: write candidate_lock.json + sha256 from val curve outputs
 	uv run --group crisis --group phase4 python -m src.crisis.phase4_sweep --mode lock --out-dir $(PHASE4_DATA_DIR) --repo-root $(CURDIR) $(if $(PHASE4_INCLUDE_CANDIDATE_2),--include-candidate-2)

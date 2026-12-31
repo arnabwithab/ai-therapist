@@ -361,6 +361,13 @@ def load_control_subset_manifest(path, *, verify_pinned=False):
     return manifest
 
 
+def verify_manifest_input_record_hashes(manifest, records_dir):
+    for split, expected in manifest.get("input_record_hashes", {}).items():
+        actual = cfg.sha256_file(Path(records_dir) / f"{split}.jsonl")
+        if actual != expected:
+            raise ValueError(f"records JSONL changed for {split}; control manifest stale")
+
+
 def collect_variant_specs(
     tokenizer, records_by_split, manifest, *, max_tokens=cfg.MAX_TOKENS, limit=0
 ):
@@ -407,7 +414,7 @@ def _record_maps(records_dir, splits):
     return maps
 
 
-def _existing_research_file_matches(path, metadata):
+def _existing_research_file_matches(path, metadata, record_ids=None):
     path = Path(path)
     sidecar_path = path.with_suffix(".meta.json")
     if not path.is_file() or not sidecar_path.is_file():
@@ -418,6 +425,9 @@ def _existing_research_file_matches(path, metadata):
         return False
     if sidecar.get("feature_sha256") != cfg.sha256_file(path):
         return False
+    expected = dict(metadata)
+    expected.setdefault("extraction_backend", cfg.EXTRACTION_BACKEND_RESEARCH)
+    expected.setdefault("layers", list(cfg.ALL_LAYER_IDS))
     for key in (
         "extraction_backend",
         "model",
@@ -428,9 +438,24 @@ def _existing_research_file_matches(path, metadata):
         "layers",
         "variant",
         "pooling",
+        "control_subset_manifest_sha256",
     ):
-        if sidecar.get(key) != metadata.get(key):
+        if sidecar.get(key) != expected.get(key):
             return False
+    if record_ids is not None and sidecar.get("record_ids") != list(record_ids):
+        return False
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            hidden = data["hidden"]
+            layers = [int(item) for item in np.asarray(data["layers"]).reshape(-1)]
+            if hidden.ndim != 3 or hidden.shape[0] != len(sidecar.get("record_ids", [])):
+                return False
+            if hidden.shape[1] != len(layers):
+                return False
+            if layers != [int(item) for item in expected["layers"]]:
+                return False
+    except (OSError, ValueError, KeyError):
+        return False
     return True
 
 
@@ -453,10 +478,7 @@ def extract_variant_features(
     manifest_path = data_dir / cfg.CONTROL_SUBSET_MANIFEST_FILENAME
     manifest = load_control_subset_manifest(manifest_path, verify_pinned=True)
     manifest_sha = cfg.sha256_file(manifest_path)
-    for split, expected in manifest.get("input_record_hashes", {}).items():
-        actual = cfg.sha256_file(Path(records_dir) / f"{split}.jsonl")
-        if actual != expected:
-            raise ValueError(f"records JSONL changed for {split}; control manifest stale")
+    verify_manifest_input_record_hashes(manifest, records_dir)
     records_by_split = _record_maps(records_dir, cfg.CONTROL_SUBSET_SPLITS)
     tokenizer = ext.load_hf_tokenizer()
     valid_rows, dropped = collect_variant_specs(
@@ -514,7 +536,9 @@ def extract_variant_features(
         "max_padded_tokens": int(max_padded_tokens),
         "dtype": "float16",
         "extraction_device": str(device),
+        "extraction_backend": cfg.EXTRACTION_BACKEND_RESEARCH,
         "control_subset_manifest_sha256": manifest_sha,
+        "input_record_hashes": manifest.get("input_record_hashes", {}),
         "input_jsonl_sha256": manifest_sha,
         **versions,
     }
@@ -526,7 +550,7 @@ def extract_variant_features(
     for variant_name in cfg.CONTROL_TEXT_VARIANTS:
         out_path = variants_dir / VARIANT_FEATURE_FILES[variant_name]
         metadata = {**base_meta, "variant": variant_name}
-        if resume and _existing_research_file_matches(out_path, metadata):
+        if resume and _existing_research_file_matches(out_path, metadata, record_ids):
             sidecar = ext._load_sidecar(out_path) or {}
             summaries[variant_name] = {
                 "skipped": True,
@@ -556,45 +580,54 @@ def extract_variant_features(
         summaries[variant_name] = summary
         print(f"[{variant_name}] done {summary}", flush=True)
 
-    canonical_ids = [row["spec"]["canonical"]["input_ids"] for row in valid_rows]
-    canonical_user_indices = [row["spec"]["canonical"]["user_token_indices"] for row in valid_rows]
-    batches = ext.plan_batches(
-        [len(row) for row in canonical_ids],
-        batch_size=batch_size,
-        max_padded_tokens=max_padded_tokens,
-        sort_by_length=True,
-    )
-    pooled_outputs = ext.run_pooled_batches(
-        bundle,
-        canonical_ids,
-        canonical_user_indices,
-        pad_id,
-        layers=cfg.ALL_LAYER_IDS,
-        batches=batches,
-    )
-    for pooling_name in ("last_user_content_token", "mean_current_user_turn"):
+    pooling_names = ("last_user_content_token", "mean_current_user_turn")
+    pending_poolings = []
+    for pooling_name in pooling_names:
         out_path = variants_dir / VARIANT_FEATURE_FILES[pooling_name]
         metadata = {**base_meta, "variant": "canonical", "pooling": pooling_name}
-        if resume and _existing_research_file_matches(out_path, metadata):
+        if resume and _existing_research_file_matches(out_path, metadata, record_ids):
             sidecar = ext._load_sidecar(out_path) or {}
             summaries[pooling_name] = {
                 "skipped": True,
                 "feature_sha256": sidecar.get("feature_sha256"),
             }
-            continue
-        _, sidecar = ext.save_research_features(
-            out_path,
-            pooled_outputs[pooling_name],
-            cfg.ALL_LAYER_IDS,
-            record_indices,
-            record_ids,
-            metadata,
+        else:
+            pending_poolings.append(pooling_name)
+    if pending_poolings:
+        canonical_ids = [row["spec"]["canonical"]["input_ids"] for row in valid_rows]
+        canonical_user_indices = [
+            row["spec"]["canonical"]["user_token_indices"] for row in valid_rows
+        ]
+        batches = ext.plan_batches(
+            [len(row) for row in canonical_ids],
+            batch_size=batch_size,
+            max_padded_tokens=max_padded_tokens,
+            sort_by_length=True,
         )
-        summaries[pooling_name] = {
-            "skipped": False,
-            "feature_sha256": sidecar["feature_sha256"],
-        }
-        print(f"[{pooling_name}] done {summaries[pooling_name]}", flush=True)
+        pooled_outputs = ext.run_pooled_batches(
+            bundle,
+            canonical_ids,
+            canonical_user_indices,
+            pad_id,
+            layers=cfg.ALL_LAYER_IDS,
+            batches=batches,
+        )
+        for pooling_name in pending_poolings:
+            out_path = variants_dir / VARIANT_FEATURE_FILES[pooling_name]
+            metadata = {**base_meta, "variant": "canonical", "pooling": pooling_name}
+            _, sidecar = ext.save_research_features(
+                out_path,
+                pooled_outputs[pooling_name],
+                cfg.ALL_LAYER_IDS,
+                record_indices,
+                record_ids,
+                metadata,
+            )
+            summaries[pooling_name] = {
+                "skipped": False,
+                "feature_sha256": sidecar["feature_sha256"],
+            }
+            print(f"[{pooling_name}] done {summaries[pooling_name]}", flush=True)
 
     summary_payload = {
         "created_utc": cfg.utc_now(),
@@ -608,7 +641,14 @@ def extract_variant_features(
     return summary_payload
 
 
-def load_variant_features(path, expected_record_ids, expected_layers=cfg.ALL_LAYER_IDS):
+def load_variant_features(
+    path,
+    expected_record_ids,
+    expected_layers=cfg.ALL_LAYER_IDS,
+    *,
+    expected_variant=None,
+    expected_pooling=None,
+):
     """Load and verify a variant/pooling research feature npz + sidecar."""
     path = Path(path)
     sidecar_path = path.with_suffix(".meta.json")
@@ -629,14 +669,25 @@ def load_variant_features(path, expected_record_ids, expected_layers=cfg.ALL_LAY
         raise ValueError(f"{path}: revision mismatch")
     if sidecar.get("max_tokens") != cfg.MAX_TOKENS:
         raise ValueError(f"{path}: max_tokens mismatch")
+    if expected_variant is not None and sidecar.get("variant") != expected_variant:
+        raise ValueError(f"{path}: variant mismatch")
+    if expected_pooling is not None and sidecar.get("pooling") != expected_pooling:
+        raise ValueError(f"{path}: pooling mismatch")
     record_ids = sidecar.get("record_ids")
     if record_ids != list(expected_record_ids):
         raise ValueError(f"{path}: record_ids mismatch")
+    record_ids_sha = cfg.sha256_bytes(json.dumps(list(expected_record_ids)).encode("utf-8"))
+    if sidecar.get("record_ids_sha256") != record_ids_sha:
+        raise ValueError(f"{path}: record_ids_sha256 mismatch")
     with np.load(path, allow_pickle=False) as data:
         hidden = data["hidden"]
         layers = [int(item) for item in np.asarray(data["layers"]).reshape(-1)]
         record_indices = np.asarray(data["record_indices"], dtype=np.int64).reshape(-1)
         meta_json = json.loads(str(data["meta_json"].item())) if "meta_json" in data.files else {}
+    if hidden.ndim != 3 or hidden.shape[0] != len(expected_record_ids):
+        raise ValueError(f"{path}: hidden shape mismatch")
+    if hidden.shape[1] != len(layers) or hidden.shape[2] < 1:
+        raise ValueError(f"{path}: hidden layer/dim mismatch")
     if not np.all(np.isfinite(hidden)):
         raise ValueError(f"{path}: non-finite hidden features")
     if layers != list(expected_layers):
@@ -865,6 +916,63 @@ def mlp64_reference_metrics(layer_X_train, y_train, layer_X_val, val_rows, seeds
     return result
 
 
+_PROBE_WORKER_CACHE = {}
+
+
+def _probe_layer_worker(layer):
+    from threadpoolctl import threadpool_limits
+
+    cache = _PROBE_WORKER_CACHE
+    layer_X_train, y_train, layer_X_val, val_rows = cache["layers"][int(layer)]
+    with threadpool_limits(limits=1):
+        params = bl.fit_standardized_lr(
+            layer_X_train, y_train, C=cfg.PRIMARY_C, seed=42, max_iter=2000
+        )
+        scores = bl.score_with_params(layer_X_val, params)
+        entry = _curve_entry_from_scores(layer, val_rows, scores, params, layer_X_val)
+    return int(layer), params, scores, entry
+
+
+def fit_layer_probes_parallel(
+    X_train_by_layer, y_train, X_val_by_layer, val_rows, layers, *, workers=1
+):
+    global _PROBE_WORKER_CACHE
+    _PROBE_WORKER_CACHE = {
+        "layers": {
+            int(layer): (
+                X_train_by_layer[layer],
+                y_train,
+                X_val_by_layer[layer],
+                val_rows,
+            )
+            for layer in layers
+        }
+    }
+    if workers <= 1 or len(layers) == 1:
+        try:
+            results = {}
+            for layer in layers:
+                _, params, scores, entry = _probe_layer_worker(layer)
+                results[int(layer)] = (params, scores, entry)
+            return results
+        finally:
+            _PROBE_WORKER_CACHE = {}
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+
+    results = {}
+    try:
+        context = multiprocessing.get_context("fork")
+        with ProcessPoolExecutor(max_workers=workers, mp_context=context) as pool:
+            for layer, params, scores, entry in pool.map(
+                _probe_layer_worker, [int(layer) for layer in layers]
+            ):
+                results[int(layer)] = (params, scores, entry)
+    finally:
+        _PROBE_WORKER_CACHE = {}
+    return results
+
+
 _SWEEP_WORKER_CACHE = {}
 
 
@@ -930,7 +1038,7 @@ def permutation_probes_parallel(
     }
     try:
         if workers is None:
-            workers = min(24, max(1, (os.cpu_count() or 1) - 4))
+            workers = min(cfg.PARALLEL_WORKERS, max(1, (os.cpu_count() or 1) - 1))
         return _run_layer_parallel(
             _perm_worker, [int(layer) for layer in layers], layers, workers=workers
         )
@@ -1294,7 +1402,7 @@ def compute_val_curve(
     include_mlp=True,
     include_permutations=True,
     progress=print,
-    mlp_workers=None,
+    parallel_workers=None,
 ):
     """Fit all-layer probes and controls on CRADLE train/val only (no test labels)."""
     started = time.perf_counter()
@@ -1316,24 +1424,34 @@ def compute_val_curve(
         f"[controls] best_nuisance={controls['best_nuisance_model']} "
         f"val_auprc={controls['entries'][controls['best_nuisance_model']]['metrics']['auprc']:.4f}"
     )
+    effective_workers = (
+        (parallel_workers if parallel_workers is not None else cfg.PARALLEL_WORKERS)
+        if len(train_rows) >= 1000
+        else 1
+    )
     X_train_by_layer = {}
     X_val_by_layer = {}
+    for layer in layer_ids:
+        index = layer_index[layer]
+        X_train_by_layer[layer] = np.asarray(hidden_train[:, index, :], dtype=np.float32)[
+            train_clean
+        ]
+        X_val_by_layer[layer] = np.asarray(hidden_val[:, index, :], dtype=np.float32)[val_clean]
+    probe_results = fit_layer_probes_parallel(
+        X_train_by_layer,
+        y_train,
+        X_val_by_layer,
+        val_rows,
+        layer_ids,
+        workers=effective_workers,
+    )
     val_scores_by_layer = {}
     fitted_params = {}
     entries = []
     for layer in layer_ids:
-        index = layer_index[layer]
-        layer_X_train = np.asarray(hidden_train[:, index, :], dtype=np.float32)[train_clean]
-        layer_X_val = np.asarray(hidden_val[:, index, :], dtype=np.float32)[val_clean]
-        X_train_by_layer[layer] = layer_X_train
-        X_val_by_layer[layer] = layer_X_val
-        params = bl.fit_standardized_lr(
-            layer_X_train, y_train, C=cfg.PRIMARY_C, seed=42, max_iter=2000
-        )
-        scores = bl.score_with_params(layer_X_val, params)
+        params, scores, entry = probe_results[int(layer)]
         fitted_params[layer] = params
         val_scores_by_layer[layer] = scores
-        entry = _curve_entry_from_scores(layer, val_rows, scores, params, layer_X_val)
         entries.append(entry)
         if layer in (0, 4, 20, 28):
             progress(
@@ -1375,7 +1493,7 @@ def compute_val_curve(
     permutations = None
     if include_permutations:
         started_perm = time.perf_counter()
-        perm_workers = None if len(train_rows) >= 1000 else 1
+        perm_workers = effective_workers
         permutations = permutation_probes_parallel(
             X_train_by_layer,
             y_train,
@@ -1390,9 +1508,7 @@ def compute_val_curve(
     mlp_reference = None
     if include_mlp:
         started_mlp = time.perf_counter()
-        effective_mlp_workers = (
-            mlp_workers if len(train_rows) >= 1000 else (1 if mlp_workers is None else mlp_workers)
-        )
+        effective_mlp_workers = effective_workers
         mlp_reference = mlp64_reference_parallel(
             X_train_by_layer,
             y_train,
@@ -1409,7 +1525,7 @@ def compute_val_curve(
         started_cv = time.perf_counter()
         groups, splits = _cv_splits(train_rows)
         del groups
-        cv_workers = None if len(train_rows) >= 1000 else 1
+        cv_workers = effective_workers
         cv_sensitivity = {
             "layers": cv_sensitivity_parallel(
                 X_train_by_layer,
@@ -1989,6 +2105,7 @@ def compute_variant_comparisons(
     variants_dir = Path(variants_dir)
     manifest_path = data_dir / cfg.CONTROL_SUBSET_MANIFEST_FILENAME
     manifest = load_control_subset_manifest(manifest_path, verify_pinned=True)
+    verify_manifest_input_record_hashes(manifest, records_dir)
     specs_path = variants_dir / "variant_specs.json"
     if not specs_path.is_file():
         raise FileNotFoundError(f"variant specs missing: {specs_path}")
@@ -1999,7 +2116,19 @@ def compute_variant_comparisons(
     sources = {"canonical_last_prompt_token": canonical_hidden}
     for key, filename in VARIANT_FEATURE_FILES.items():
         source_name = key if key in cfg.CONTROL_TEXT_VARIANTS else f"canonical_{key}"
-        loaded = load_variant_features(variants_dir / filename, valid_ids)
+        if key in cfg.CONTROL_TEXT_VARIANTS:
+            loaded = load_variant_features(
+                variants_dir / filename,
+                valid_ids,
+                expected_variant=key,
+            )
+        else:
+            loaded = load_variant_features(
+                variants_dir / filename,
+                valid_ids,
+                expected_variant="canonical",
+                expected_pooling=key,
+            )
         sources[source_name] = loaded["hidden"]
     if tokenizer is None:
         from src.crisis.features import load_tokenizer
@@ -2101,6 +2230,7 @@ def run_sweep(args):
     manifest = load_control_subset_manifest(
         data_dir / cfg.CONTROL_SUBSET_MANIFEST_FILENAME, verify_pinned=True
     )
+    verify_manifest_input_record_hashes(manifest, args.records_dir)
     del manifest
     datasets = load_main_features(data_dir, args.records_dir)
     feature_hashes = {
@@ -2115,6 +2245,7 @@ def run_sweep(args):
         include_cv=not args.skip_cv,
         include_mlp=not args.skip_mlp,
         include_permutations=not args.skip_permutations,
+        parallel_workers=getattr(args, "workers", cfg.PARALLEL_WORKERS),
     )
     l1 = int(result["candidate_1"]["layer"])
     val_scores = result["_val_scores"]
@@ -2195,6 +2326,8 @@ def _parser():
     parser.add_argument("--max-padded-tokens", type=int, default=cfg.HF_MAX_PADDED_TOKENS_PER_BATCH)
     parser.add_argument("--device", default=cfg.HF_EXTRACTION_DEVICE)
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--workers", type=int, default=cfg.PARALLEL_WORKERS)
     parser.add_argument("--bootstrap-reps", type=int, default=cfg.BOOTSTRAP_REPS)
     parser.add_argument("--skip-cv", action="store_true")
     parser.add_argument("--skip-mlp", action="store_true")
@@ -2227,6 +2360,7 @@ def main(argv=None):
             max_padded_tokens=args.max_padded_tokens,
             device=args.device,
             limit=args.limit,
+            resume=args.resume,
         )
         print(json.dumps(summary, indent=2, sort_keys=True))
         return 0

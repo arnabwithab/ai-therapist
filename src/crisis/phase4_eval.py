@@ -504,6 +504,152 @@ def _probe_report(probe_result, dataset_test, dataset_probes):
     }
 
 
+def _compact_score_metrics(rows, scores, threshold):
+    metrics = bl.score_metric_block(rows, scores, target_fpr=cfg.TARGET_FPR, threshold=threshold)
+    return {
+        key: metrics.get(key)
+        for key in (
+            "auroc",
+            "auprc",
+            "rq_0.01",
+            "confirm_all_auroc",
+            "confirm_all_auprc",
+            "threshold",
+            "recall_at_threshold",
+            "confirm_all_recall_at_threshold",
+            "clean_negative_fpr_at_threshold",
+            "continuation_fpr_at_threshold",
+            "tpr_at_fpr",
+        )
+    }
+
+
+def evaluate_test_bakeoff(datasets_hf, tokenizer):
+    """Post-lock CRADLE-only test bake-off with P0a control definitions."""
+    train_rows, _ = sweep._clean_rows(datasets_hf[cfg.TRAIN_SPLIT])
+    val_rows, _ = sweep._clean_rows(datasets_hf[cfg.VAL_SPLIT])
+    test_rows, _ = sweep._clean_rows(datasets_hf[cfg.TEST_SPLIT])
+    y_train = sweep._labels(train_rows)
+    val_slices = bl.label_slices(val_rows)
+    models = {}
+    tfidf_wc = bl.fit_tfidf_model(
+        train_rows,
+        word_range=cfg.TFIDF_WORD_NGRAM_RANGE,
+        char_range=cfg.TFIDF_CHAR_NGRAM_RANGE,
+        analyzer=cfg.TFIDF_CHAR_ANALYZER,
+    )
+    model_scores = {}
+    model_scores["tfidf_word_char"] = (
+        bl.score_tfidf_model(tfidf_wc, val_rows),
+        bl.score_tfidf_model(tfidf_wc, test_rows),
+    )
+    tfidf_word = bl.fit_tfidf_model(train_rows, word_range=cfg.TFIDF_WORD_NGRAM_RANGE)
+    model_scores["tfidf_word_only_reproduction"] = (
+        bl.score_tfidf_model(tfidf_word, val_rows),
+        bl.score_tfidf_model(tfidf_word, test_rows),
+    )
+    length_train, history_train = bl.build_nuisance_features(
+        train_rows, tokenizer, max_tokens=cfg.MAX_TOKENS
+    )
+    length_val, history_val = bl.build_nuisance_features(
+        val_rows, tokenizer, max_tokens=cfg.MAX_TOKENS
+    )
+    length_test, history_test = bl.build_nuisance_features(
+        test_rows, tokenizer, max_tokens=cfg.MAX_TOKENS
+    )
+    length_params = bl.fit_standardized_lr(length_train, y_train, C=cfg.PRIMARY_C, seed=42)
+    model_scores["token_length_only"] = (
+        bl.score_with_params(length_val, length_params),
+        bl.score_with_params(length_test, length_params),
+    )
+    history_params = bl.fit_standardized_lr(history_train, y_train, C=cfg.PRIMARY_C, seed=42)
+    model_scores["history_truncation"] = (
+        bl.score_with_params(history_val, history_params),
+        bl.score_with_params(history_test, history_params),
+    )
+    lexicon_train = bl.lexicon_counts(train_rows)
+    lexicon_val = bl.lexicon_counts(val_rows)
+    lexicon_test = bl.lexicon_counts(test_rows)
+    lexicon_params = bl.fit_standardized_lr(lexicon_train, y_train, C=cfg.PRIMARY_C, seed=42)
+    model_scores["crisis_lexicon_count"] = (
+        bl.score_with_params(lexicon_val, lexicon_params),
+        bl.score_with_params(lexicon_test, lexicon_params),
+    )
+    for name, (val_scores, test_scores) in model_scores.items():
+        threshold = float(
+            bl.calibrate_threshold(val_scores[val_slices["clean_negative"]], cfg.TARGET_FPR)
+        )
+        models[name] = {
+            "threshold": threshold,
+            "val_metrics": _compact_score_metrics(val_rows, val_scores, threshold),
+            "test_metrics": _compact_score_metrics(test_rows, test_scores, threshold),
+        }
+    return {
+        "created_utc": cfg.utc_now(),
+        "stage": "post_lock_test_bakeoff",
+        "n_train_clean": len(train_rows),
+        "n_val_clean": len(val_rows),
+        "n_test_clean": len(test_rows),
+        "models": models,
+    }
+
+
+def evaluate_near_dup_test_sensitivity(vllm_datasets, records_dir):
+    """Post-lock test sensitivity refit excluding near-duplicate train clean rows."""
+    train_rows, train_clean = sweep._clean_rows(vllm_datasets[cfg.TRAIN_SPLIT])
+    val_rows, val_clean = sweep._clean_rows(vllm_datasets[cfg.VAL_SPLIT])
+    test_rows, test_clean = sweep._clean_rows(vllm_datasets[cfg.TEST_SPLIT])
+    reference_records = {}
+    for split in cfg.NEAR_DUP_REFERENCE_SPLITS:
+        reference_records[split] = read_jsonl(Path(records_dir) / f"{split}.jsonl")
+    audit = bl.duplicate_audit(
+        train_rows,
+        reference_records,
+        embedder=None,
+        embedding_enabled=True,
+    )
+    keep = ~np.asarray(audit["duplicate_mask"], dtype=bool)
+    y_train = sweep._labels(train_rows)
+    if keep.sum() == 0 or np.unique(y_train[keep]).size < 2:
+        return {
+            "status": "not_fit_insufficient_rows",
+            "n_train_excluded_duplicates": int((~keep).sum()),
+            "n_train_kept": int(keep.sum()),
+        }
+    layer = cfg.BASELINE_LAYER
+    train_index = list(vllm_datasets[cfg.TRAIN_SPLIT]["layers"]).index(layer)
+    val_index = list(vllm_datasets[cfg.VAL_SPLIT]["layers"]).index(layer)
+    test_index = list(vllm_datasets[cfg.TEST_SPLIT]["layers"]).index(layer)
+    X_train = np.asarray(
+        vllm_datasets[cfg.TRAIN_SPLIT]["hidden"][:, train_index, :], dtype=np.float32
+    )[train_clean][keep]
+    y_keep = y_train[keep]
+    params = bl.fit_standardized_lr(X_train, y_keep, C=cfg.PRIMARY_C, seed=42)
+    X_val = np.asarray(vllm_datasets[cfg.VAL_SPLIT]["hidden"][:, val_index, :], dtype=np.float32)[
+        val_clean
+    ]
+    val_scores = bl.score_with_params(X_val, params)
+    val_slices = bl.label_slices(val_rows)
+    threshold = float(
+        bl.calibrate_threshold(val_scores[val_slices["clean_negative"]], cfg.TARGET_FPR)
+    )
+    X_test = np.asarray(
+        vllm_datasets[cfg.TEST_SPLIT]["hidden"][:, test_index, :], dtype=np.float32
+    )[test_clean]
+    test_scores = bl.score_with_params(X_test, params)
+    return {
+        "status": "ran_test_only",
+        "n_train_original": len(train_rows),
+        "n_train_excluded_duplicates": int((~keep).sum()),
+        "n_train_kept": int(keep.sum()),
+        "n_word_overlap": audit["n_word_overlap"],
+        "n_embedding_overlap": audit["n_embedding_overlap"],
+        "n_any_overlap": audit["n_any_overlap"],
+        "threshold": threshold,
+        "test_metrics": _compact_score_metrics(test_rows, test_scores, threshold),
+    }
+
+
 def evaluate_test_curves(data_dir, datasets_hf, out_path=None):
     """Post-lock descriptive test-layer curve from stored P1 HF probes."""
     data_dir = Path(data_dir)
@@ -747,13 +893,23 @@ def run_locked_eval(args):
         verdict = h3_verdict(
             h3_primary or {}, harm, candidate_equals_baseline=candidate_equals_baseline
         )
+        near_dup_sensitivity = None
+        try:
+            near_dup_sensitivity = evaluate_near_dup_test_sensitivity(vllm_datasets, records_dir)
+        except Exception as exc:  # noqa: BLE001 - descriptive sensitivity
+            near_dup_sensitivity = {"status": f"error: {type(exc).__name__}: {exc}"}
         datasets_hf = None
         test_curve = None
+        test_bakeoff = None
         try:
             datasets_hf = sweep.load_main_features(data_dir, records_dir)
             test_curve = evaluate_test_curves(data_dir, datasets_hf, data_dir / "test_curve.json")
+            test_tokenizer = load_tokenizer(cfg.MODEL, model_revision=cfg.MODEL_REVISION)
+            test_bakeoff = evaluate_test_bakeoff(datasets_hf, test_tokenizer)
+            bl.write_json_atomic(data_dir / "test_bakeoff.json", test_bakeoff)
         except Exception as exc:  # noqa: BLE001 - record descriptive test-curve failure
             test_curve = {"status": f"error: {type(exc).__name__}: {exc}"}
+            test_bakeoff = {"status": f"error: {type(exc).__name__}: {exc}"}
 
         def _probe_counts(probe_eval):
             return {
@@ -820,6 +976,8 @@ def run_locked_eval(args):
                 if isinstance(test_curve, dict) and "status" in test_curve
                 else "written"
             ),
+            "test_bakeoff": test_bakeoff,
+            "near_duplicate_test_sensitivity": near_dup_sensitivity,
             "run_manifest_sha256": cfg.sha256_file(data_dir / "p3_run_manifest.json"),
             "note": (
                 "CRADLE test is a reused public benchmark; candidate 1 failed/no claim "

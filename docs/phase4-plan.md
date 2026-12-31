@@ -620,6 +620,41 @@ No GPU needed for unit tests.
   after lock). Post-lock test curve metrics are computed by `phase4_eval` during
   `locked_eval` into `data/crisis/phase4/test_curve.json` and summarized in the final
   report. `phase4_sweep.py` never writes final `report.md`.
+**P1 implementation clarifications (frozen pre-lock, 2026-12-31).**
+- Fixed control subset: clean rows of `cradle_train`/`cradle_val`/`cradle_test` only,
+  whole dialogues, stratified by `(split, clean_positive|clean_negative)`. Targets use
+  largest-remainder allocation of 1,500 rows across the six strata in sorted stratum
+  order; one `np.random.default_rng(42)` shuffles dialogue IDs per stratum and includes
+  whole dialogues until the stratum cumulative row count reaches/exceeds its quota.
+  Exact manifest: 1,517 rows / 407 dialogues (train 1,167; val 148; test 202), SHA-256
+  `ff59fbe05b01ffb4497a11bfbea0ae0079011f6997e277ae7fc175fedc07477e` pinned in
+  `phase4_config.py` and lock; test labels are used only for stratum membership in this
+  manifest, never scored or used for fitting pre-lock. All 1,517 rows had non-empty
+  spans for every variant (0 dropped). `phase4-variants` writes
+  `data/crisis/phase4/variants/` with per-variant sidecars and `variant_specs.json`.
+- Text variants use the standard chat template (canonical char/left-token truncation):
+  `current_turn_only` keeps only the last user message; `assistant_turn_neutralized`
+  replaces every assistant message with `"."`; `length_matched` left-truncates the
+  canonical prompt token IDs from the front to `len(current_turn_only)` (keeps
+  canonical IDs unchanged if current-only is longer). Variant matrix is minimal reading:
+  three text variants at standard `last_prompt_token` pooling plus two canonical-prompt
+  poolings (`last_user_content_token`, `mean_current_user_turn`), compared with canonical
+  `last_prompt_token` on the exact valid subset intersection. Spans come from fast
+  tokenizer `offset_mapping` on the exact char-truncated template string mapped through
+  left token truncation; `last_prompt_token` is `hidden[:, -1, :]`.
+- Nested-CV sensitivity is implemented as 3-fold dialogue-grouped `GroupKFold` on clean
+  train rows with the full `C∈{0.1,1,10}` grid reported out-of-fold per layer (no inner
+  selection; tie smaller C); MLP-64 reference runs the fixed sklearn estimator/seeds in
+  parallel single-BLAS-thread fork workers (numerically identical per seed). Bootstrap
+  uses one shared `np.random.default_rng(42)` 2,000-rep whole-dialogue resample set for
+  all layers/controls/bands/peak stability; simultaneous bands are
+  `point ± q95(max_l |metric_l^b − metric_l|)` over all 29 indices; MDE is computed from
+  HF-val paired `R_q(l1) - R_q(layer20)` bootstrap SD. Variant comparisons refit probes
+  and nuisance controls on subset train only, calibrate on subset val clean negatives,
+  and run the same bootstrap deltas vs the best subset nuisance; test metrics are
+  deferred to `locked_eval`. Candidate 1 `extraction_layers` keeps the production
+  8-layer list when `l1` is in it, else sorted `{l1,20}` under separate review.
+
 - **Candidates and P2 manifest from val only:** candidate 1 layer `l1` = argmax val AUPRC
   among decoder layers **`1..28`** (embedding ID 0 reported in RQ1 but excluded from
   deployable candidate 1; ties lower). P2 primary `L*` = argmax val AUPRC among decoder
@@ -1008,4 +1043,5 @@ authoritative; superseded line values are intentionally not repeated here).
 | Pre-implementation adversarial audit (2026-12-27): confirm-only naming collision, threshold operator, R_q endpoint/dedupe ambiguity, baseline hash/row-set gaps, production guard conflict, missing control/near-dup constants, parity token-ID circularity, extractor metadata hash self-reference, stale layer-18 refs, lock path vs data ignore, TPR@FPR definition, split-scoped dialogue IDs, P083 sensitivity, test markers | Resolved before P0/P1 lock: explicit confirm-all vs strict confirm-only naming; `threshold_at_fpr` pinned; R_q upper-envelope/endpoints fixed; all cache/record SHA-256 and tolerances in config; narrow backend-rejection guard authorized in train/vllm_probe; control/lexicon/near-dup constants fixed; parity captures sent prompt IDs and forces truncated rows, sidecar stores feature SHA; layer-20 references corrected; TPR@FPR convention clarified; split-scoped dialogue keys + global record-ID audit; P083 sensitivity config; gpu/remote markers registered (§2–§5, §12) |
 | Lock path tracked-vs-ignored (2026-12-27): `data/crisis/` is gitignored | Lock manifest stays under `data/crisis/phase4/` (local-only); its SHA-256 is pinned in a tracked lock-hash file committed before `locked_eval`, or the manifest itself is force-added only with explicit user approval (§3 lock mechanics, §8) |
 | P0b parity amendment (2026-12-31): original classifier mean-abs-prob-diff gate ≤0.01 failed at 0.022420 on bf16 HF/PEFT vs vLLM drift; vector/token/rank/decision gates passed; same-HF batch1-vs-batched drift 0.020900 | Pre-P1/pre-lock engineering amendment to ≤0.03 with full provenance/diagnostics and archived failed report; all other gates unchanged; no P1/test-label scoring before amendment; recorded in `parity.json.gate_amendment` and §4.2 |
+| P1 implementation clarifications pre-lock (2026-12-31): manifest algorithm/counts (1517 rows), length-matched = canonical token suffix, minimal variant matrix, 3-fold dialogue-grouped CV grid, parallel single-thread MLP, shared 2000-rep bootstrap default_rng(42), variant controls on subset | Recorded in §5 pre-lock; no test labels scored; locks include manifest hash/probe hashes/curve hash |
 | Phase 3 superseded baseline (2026-12-27 update): CRADLE-only 8-layer extraction, selected layer 20, threshold 0.998901, tracked artifact with `extraction_layers`; old layer-18 addendum/CRADLE+ICON runs now historical §10.2/§10.3 | Phase 4 anchored to current layer-20 baseline throughout; parity gate uses current 8-layer production list and tracked layer-20 classifier; P3 compares against same-backend layer-20 refit and supports `extraction_layers` contract; old layer-18 numbers retained only as historical context (§2, §4.2, §7, §10, this record) |

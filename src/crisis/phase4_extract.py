@@ -669,7 +669,17 @@ def compute_variant_prompt_specs(tokenizer, conversation, max_tokens=cfg.MAX_TOK
             raise ValueError(
                 "offset-aware canonical tokenization differs from format.render_probe_text"
             )
-    current_conv = [_last_user_message(conversation)]
+    try:
+        current_conv = [_last_user_message(conversation)]
+    except ValueError:
+        return {
+            "valid": False,
+            "dropped_reasons": {"current_turn_only": "no_user_content"},
+            "canonical": canonical,
+            "current_turn_only": None,
+            "assistant_turn_neutralized": None,
+            "length_matched": None,
+        }
     current_only = render_prompt_with_spans(tokenizer, current_conv, max_tokens=max_tokens)
     neutral_conv = [
         {**message, "content": "."} if message.get("role") == "assistant" else dict(message)

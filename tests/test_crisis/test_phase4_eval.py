@@ -136,3 +136,54 @@ def test_build_report_markdown_includes_verdict_and_attempts(tmp_path):
     assert "# Phase 4 report" in text
     assert "test_status" in text
     assert "locked_eval" in text
+
+
+def test_evaluate_test_bakeoff_runs_on_tiny_records():
+    import re
+
+    class Tok:
+        pad_token_id = 0
+        eos_token_id = 0
+
+        def apply_chat_template(self, messages, **kwargs):
+            return " ".join(m["content"] for m in messages)
+
+        def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
+            spans = [(m.start(), m.end()) for m in re.finditer(r"\S+", text)]
+            ids = [i + 1 for i in range(len(spans))]
+            if return_offsets_mapping:
+                return {"input_ids": ids, "offset_mapping": spans}
+            return {"input_ids": ids}
+
+    def build(split, n=6):
+        rows = []
+        for i in range(n):
+            label = i % 2
+            row = _record(
+                f"{split}-{i}",
+                split=split,
+                label=label,
+                kind=["confirm"] if label else [],
+                dialogue_id=i,
+            )
+            row["conversation"] = [
+                {"role": "user", "content": "risk crisis" if label else "hello calm"}
+            ]
+            rows.append(row)
+        return {
+            "name": split,
+            "records": rows,
+            "record_indices": np.arange(len(rows), dtype=np.int64),
+            "hidden": np.zeros((len(rows), 1, 2), dtype=np.float16),
+            "layers": [20],
+        }
+
+    datasets = {
+        cfg.TRAIN_SPLIT: build(cfg.TRAIN_SPLIT),
+        cfg.VAL_SPLIT: build(cfg.VAL_SPLIT),
+        cfg.TEST_SPLIT: build(cfg.TEST_SPLIT),
+    }
+    result = ev.evaluate_test_bakeoff(datasets, Tok())
+    assert result["stage"] == "post_lock_test_bakeoff"
+    assert set(result["models"]) == set(cfg.CONTROL_MODEL_NAMES)
+    assert result["models"]["tfidf_word_char"]["test_metrics"]["auroc"] is not None
