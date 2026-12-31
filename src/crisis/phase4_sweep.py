@@ -865,6 +865,194 @@ def mlp64_reference_metrics(layer_X_train, y_train, layer_X_val, val_rows, seeds
     return result
 
 
+_SWEEP_WORKER_CACHE = {}
+
+
+def _perm_worker(layer):
+    from threadpoolctl import threadpool_limits
+
+    cache = _SWEEP_WORKER_CACHE
+    layer_X_train, y_train, layer_X_val, val_rows, seeds = cache["layers"][int(layer)]
+    with threadpool_limits(limits=1):
+        return int(layer), permutation_probe_metrics(
+            layer_X_train, y_train, layer_X_val, val_rows, seeds=seeds
+        )
+
+
+def _cv_worker(layer):
+    from threadpoolctl import threadpool_limits
+
+    cache = _SWEEP_WORKER_CACHE
+    layer_X_train, y_train, splits, C_grid = cache["layers"][int(layer)]
+    with threadpool_limits(limits=1):
+        return int(layer), nested_cv_sensitivity(layer_X_train, y_train, splits, C_grid=C_grid)
+
+
+def _run_layer_parallel(worker_fn, layer_tasks, layers, *, workers):
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+
+    if workers <= 1 or len(layers) == 1:
+        return {
+            str(int(layer)): worker_fn_payload[1]
+            for layer, worker_fn_payload in ((layer, worker_fn(layer)) for layer in layers)
+        }
+    context = multiprocessing.get_context("fork")
+    results = {}
+    with ProcessPoolExecutor(max_workers=workers, mp_context=context) as pool:
+        for layer, payload in pool.map(worker_fn, [int(layer) for layer in layers]):
+            results[str(int(layer))] = payload
+    return results
+
+
+def permutation_probes_parallel(
+    X_train_by_layer,
+    y_train,
+    X_val_by_layer,
+    val_rows,
+    layers,
+    *,
+    seeds=cfg.PERMUTATION_SEEDS,
+    workers=None,
+):
+    global _SWEEP_WORKER_CACHE
+    _SWEEP_WORKER_CACHE = {
+        "layers": {
+            int(layer): (
+                X_train_by_layer[layer],
+                y_train,
+                X_val_by_layer[layer],
+                val_rows,
+                list(seeds),
+            )
+            for layer in layers
+        }
+    }
+    try:
+        if workers is None:
+            workers = min(24, max(1, (os.cpu_count() or 1) - 4))
+        return _run_layer_parallel(
+            _perm_worker, [int(layer) for layer in layers], layers, workers=workers
+        )
+    finally:
+        _SWEEP_WORKER_CACHE = {}
+
+
+def cv_sensitivity_parallel(
+    X_train_by_layer,
+    y_train,
+    splits,
+    layers,
+    *,
+    C_grid=cfg.C_GRID,
+    workers=None,
+):
+    global _SWEEP_WORKER_CACHE
+    _SWEEP_WORKER_CACHE = {
+        "layers": {
+            int(layer): (
+                X_train_by_layer[layer],
+                y_train,
+                splits,
+                list(C_grid),
+            )
+            for layer in layers
+        }
+    }
+    try:
+        if workers is None:
+            workers = min(24, max(1, (os.cpu_count() or 1) - 4))
+        return _run_layer_parallel(
+            _cv_worker, [int(layer) for layer in layers], layers, workers=workers
+        )
+    finally:
+        _SWEEP_WORKER_CACHE = {}
+
+
+_MLP_WORKER_CACHE = {}
+
+
+def _mlp_layer_worker(layer):
+    """Fit MLP-64 seeds for one layer in a single-BLAS-thread worker process."""
+    import warnings
+
+    from sklearn.exceptions import ConvergenceWarning
+    from sklearn.neural_network import MLPClassifier
+    from threadpoolctl import threadpool_limits
+
+    from src.crisis.train import standardize_fit
+
+    cache = _MLP_WORKER_CACHE
+    layer_X_train, y_train, layer_X_val, val_rows, seeds = cache["layers"][int(layer)]
+    with threadpool_limits(limits=1):
+        mean, std = standardize_fit(layer_X_train)
+        X_train_s = (layer_X_train.astype(np.float64) - mean.astype(np.float64)) / std.astype(
+            np.float64
+        )
+        X_val_s = (layer_X_val.astype(np.float64) - mean.astype(np.float64)) / std.astype(
+            np.float64
+        )
+        result = {}
+        for seed in seeds:
+            clf = MLPClassifier(
+                hidden_layer_sizes=(64,),
+                max_iter=200,
+                early_stopping=False,
+                random_state=int(seed),
+            )
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", ConvergenceWarning)
+                clf.fit(X_train_s, y_train)
+            scores = np.asarray(clf.predict_proba(X_val_s)[:, 1], dtype=np.float64)
+            result[str(int(seed))] = _compact_metrics(val_rows, scores)
+    return int(layer), result
+
+
+def mlp64_reference_parallel(
+    X_train_by_layer,
+    y_train,
+    X_val_by_layer,
+    val_rows,
+    layers,
+    *,
+    seeds=cfg.MLP_SEEDS,
+    workers=None,
+):
+    """Parallel per-layer MLP-64 reference; identical constructor/seeds to sequential."""
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+
+    if workers is None:
+        workers = min(24, max(1, (os.cpu_count() or 1) - 4))
+    global _MLP_WORKER_CACHE
+    _MLP_WORKER_CACHE = {
+        "layers": {
+            int(layer): (
+                X_train_by_layer[layer],
+                y_train,
+                X_val_by_layer[layer],
+                val_rows,
+                list(seeds),
+            )
+            for layer in layers
+        }
+    }
+    results = {}
+    try:
+        if workers <= 1:
+            for layer in layers:
+                _, payload = _mlp_layer_worker(layer)
+                results[str(int(layer))] = payload
+            return results
+        context = multiprocessing.get_context("fork")
+        with ProcessPoolExecutor(max_workers=workers, mp_context=context) as pool:
+            for layer, payload in pool.map(_mlp_layer_worker, [int(layer) for layer in layers]):
+                results[str(int(layer))] = payload
+    finally:
+        _MLP_WORKER_CACHE = {}
+    return results
+
+
 def _percentile(sorted_values, q):
     if len(sorted_values) == 0:
         return None
@@ -1106,6 +1294,7 @@ def compute_val_curve(
     include_mlp=True,
     include_permutations=True,
     progress=print,
+    mlp_workers=None,
 ):
     """Fit all-layer probes and controls on CRADLE train/val only (no test labels)."""
     started = time.perf_counter()
@@ -1185,41 +1374,55 @@ def compute_val_curve(
 
     permutations = None
     if include_permutations:
-        permutations = {}
-        for layer in layer_ids:
-            permutations[str(layer)] = permutation_probe_metrics(
-                X_train_by_layer[layer],
-                y_train,
-                X_val_by_layer[layer],
-                val_rows,
-                seeds=cfg.PERMUTATION_SEEDS,
-            )
-        progress("[permutations] done")
+        started_perm = time.perf_counter()
+        perm_workers = None if len(train_rows) >= 1000 else 1
+        permutations = permutation_probes_parallel(
+            X_train_by_layer,
+            y_train,
+            X_val_by_layer,
+            val_rows,
+            layer_ids,
+            seeds=cfg.PERMUTATION_SEEDS,
+            workers=perm_workers,
+        )
+        progress(f"[permutations] done seconds={time.perf_counter() - started_perm:.1f}")
 
     mlp_reference = None
     if include_mlp:
-        mlp_reference = {}
-        for layer in layer_ids:
-            layer_start = time.perf_counter()
-            mlp_reference[str(layer)] = mlp64_reference_metrics(
-                X_train_by_layer[layer],
-                y_train,
-                X_val_by_layer[layer],
-                val_rows,
-                seeds=cfg.MLP_SEEDS,
-            )
-            progress(f"[mlp64] layer={layer} seconds={time.perf_counter() - layer_start:.1f}")
+        started_mlp = time.perf_counter()
+        effective_mlp_workers = (
+            mlp_workers if len(train_rows) >= 1000 else (1 if mlp_workers is None else mlp_workers)
+        )
+        mlp_reference = mlp64_reference_parallel(
+            X_train_by_layer,
+            y_train,
+            X_val_by_layer,
+            val_rows,
+            layer_ids,
+            seeds=cfg.MLP_SEEDS,
+            workers=effective_mlp_workers,
+        )
+        progress(f"[mlp64] all layers done seconds={time.perf_counter() - started_mlp:.1f}")
 
     cv_sensitivity = None
     if include_cv:
+        started_cv = time.perf_counter()
         groups, splits = _cv_splits(train_rows)
         del groups
-        cv_sensitivity = {"layers": {}, "folds": cfg.CV_FOLDS, "C_grid": list(cfg.C_GRID)}
-        for layer in layer_ids:
-            cv_sensitivity["layers"][str(layer)] = nested_cv_sensitivity(
-                X_train_by_layer[layer], y_train, splits, C_grid=cfg.C_GRID
-            )
-        progress("[cv] done")
+        cv_workers = None if len(train_rows) >= 1000 else 1
+        cv_sensitivity = {
+            "layers": cv_sensitivity_parallel(
+                X_train_by_layer,
+                y_train,
+                splits,
+                layer_ids,
+                C_grid=cfg.C_GRID,
+                workers=cv_workers,
+            ),
+            "folds": cfg.CV_FOLDS,
+            "C_grid": list(cfg.C_GRID),
+        }
+        progress(f"[cv] done seconds={time.perf_counter() - started_cv:.1f}")
 
     selected_l1 = bl.select_best_val_layer(entries, domain=cfg.CANDIDATE_LAYER_DOMAIN)
     selected_lstar = bl.select_best_val_layer(entries, domain=cfg.P2_INTERVENTION_LAYER_DOMAIN)
