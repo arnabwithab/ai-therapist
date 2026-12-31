@@ -1039,7 +1039,8 @@ the grid. Until experiments are frozen, no phase-4 result enters the IJCAI submi
   `[-0.1626,0.1300]`); near-dup sensitivity AUPRC `0.8792`; variant test metrics and
   exploratory candidate 2 (AUPRC `0.9053`, `R_q=0.4718`, C-matched Δ`R_q` `-0.0261`,
   CI `[-0.1047,0.0645]`) written. Two reporting-only failed attempts (`deployment_check`
-  None, then runner recursion) logged; third attempt succeeded. P2 not run (stability
+  None, then runner recursion) logged; third attempt completed with lock verified
+  (H3 not run because candidate=baseline; harm bounds pass). P2 not run (stability
   gate `<50%`); F029 unchanged, no production promotion.
 
 ## 10. Risks, limitations and ethics
