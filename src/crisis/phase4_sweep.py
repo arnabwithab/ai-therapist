@@ -684,11 +684,12 @@ def load_variant_features(
         and sidecar.get("control_subset_manifest_sha256") != expected_manifest_sha256
     ):
         raise ValueError(f"{path}: control manifest SHA-256 mismatch")
-    if (
-        expected_input_record_hashes is not None
-        and sidecar.get("input_record_hashes") != expected_input_record_hashes
-    ):
-        raise ValueError(f"{path}: input_record_hashes mismatch")
+    if expected_input_record_hashes is not None:
+        # Legacy pre-P1 files lack this field; the pinned manifest SHA above plus
+        # verify_manifest_input_record_hashes anchors their record provenance.
+        sidecar_hashes = sidecar.get("input_record_hashes")
+        if sidecar_hashes is not None and sidecar_hashes != expected_input_record_hashes:
+            raise ValueError(f"{path}: input_record_hashes mismatch")
     record_ids = sidecar.get("record_ids")
     if record_ids != list(expected_record_ids):
         raise ValueError(f"{path}: record_ids mismatch")
@@ -2159,6 +2160,8 @@ def compute_variant_comparisons(
     if specs.get("control_subset_manifest_sha256") != manifest_sha:
         raise ValueError("variant specs control manifest SHA-256 mismatch")
     valid_ids = list(specs["valid_record_ids_sorted"])
+    if valid_ids != list(manifest["record_ids_sorted"]):
+        raise ValueError("variant specs valid ids do not cover the pinned control subset")
     rows = _subset_rows_from_manifest(records_dir, manifest, valid_ids)
     canonical_hidden = _main_subset_hidden(main_datasets, rows, valid_ids)
     sources = {"canonical_last_prompt_token": canonical_hidden}

@@ -185,6 +185,23 @@ def test_collect_variant_specs_and_load_variant_features(tmp_path):
         )
     with pytest.raises(ValueError, match="variant mismatch"):
         sw.load_variant_features(out, record_ids, expected_variant="length_matched")
+    legacy_meta = {key: value for key, value in meta.items() if key != "input_record_hashes"}
+    legacy_out = tmp_path / "legacy.npz"
+    ext.save_research_features(
+        legacy_out,
+        np.zeros((2, len(cfg.ALL_LAYER_IDS), 4), dtype=np.float16),
+        cfg.ALL_LAYER_IDS,
+        [0, 1],
+        record_ids,
+        legacy_meta,
+    )
+    legacy_loaded = sw.load_variant_features(
+        legacy_out,
+        record_ids,
+        expected_manifest_sha256="a" * 64,
+        expected_input_record_hashes=dict(cfg.BASELINE_RECORD_SHA256),
+    )
+    assert legacy_loaded["hidden"].shape == (2, 29, 4)
 
 
 def test_load_control_subset_manifest_validates_sorting_and_seed(tmp_path):

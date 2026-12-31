@@ -972,6 +972,8 @@ def evaluate_variant_test_metrics(
     if specs.get("control_subset_manifest_sha256") != manifest_sha:
         return {"status": "variant_specs_manifest_hash_mismatch"}
     valid_ids = list(specs["valid_record_ids_sorted"])
+    if valid_ids != list(manifest["record_ids_sorted"]):
+        return {"status": "variant_specs_record_ids_mismatch"}
     rows = sweep._subset_rows_from_manifest(records_dir, manifest, valid_ids)
     sources = {
         "canonical_last_prompt_token": sweep._main_subset_hidden(datasets_hf, rows, valid_ids)
