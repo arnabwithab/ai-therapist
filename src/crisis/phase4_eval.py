@@ -430,41 +430,52 @@ def _load_or_extract_vllm_locked(args, lock, data_dir, records_dir):
     records_dir = Path(records_dir)
     repo_root = cfg.PROJECT_ROOT
     if layers == list(cfg.PRODUCTION_EXTRACTION_LAYERS):
-        cached_dir = repo_root / "data" / "crisis" / "features"
-        datasets = {}
-        ok = True
-        for name in (cfg.TRAIN_SPLIT, cfg.VAL_SPLIT, cfg.TEST_SPLIT, cfg.PROBES_SPLIT):
-            rel = f"data/crisis/features/{name}.npz"
-            expected_hash = _lock_expected_hash_for_path(lock, rel)
-            if expected_hash is None:
-                ok = False
-                break
-            try:
-                datasets[name] = bl.load_feature_dataset(
-                    cached_dir,
-                    records_dir,
-                    name,
-                    expected_backend=cfg.EXTRACTION_BACKEND_VLLM,
-                    expected_layers=layers,
-                    expected_feature_sha=expected_hash,
-                    expected_record_sha=_lock_expected_hash_for_path(
-                        lock, f"data/crisis/processed/{name}.jsonl"
-                    ),
-                    require_sidecar=False,
-                    require_model_provenance=True,
-                    expected_coverage=(
-                        "clean" if name in (cfg.TRAIN_SPLIT, cfg.VAL_SPLIT) else "all"
-                    ),
-                )
-            except (OSError, ValueError):
-                ok = False
-                break
-        if ok:
-            return datasets, {
-                "source": "verified_cached_vllm_8layer_features",
-                "layers": layers,
-                "feature_hashes": {name: datasets[name]["feature_sha256"] for name in datasets},
-            }
+        cached_candidates = [
+            repo_root / "data" / "crisis" / "features",
+            data_dir / "vllm_features",
+        ]
+        for cached_dir in cached_candidates:
+            datasets = {}
+            ok = True
+            for name in (cfg.TRAIN_SPLIT, cfg.VAL_SPLIT, cfg.TEST_SPLIT, cfg.PROBES_SPLIT):
+                try:
+                    rel = str(
+                        (cached_dir / f"{name}.npz").resolve().relative_to(repo_root.resolve())
+                    )
+                except ValueError:
+                    ok = False
+                    break
+                expected_hash = _lock_expected_hash_for_path(lock, rel)
+                if expected_hash is None:
+                    ok = False
+                    break
+                try:
+                    datasets[name] = bl.load_feature_dataset(
+                        cached_dir,
+                        records_dir,
+                        name,
+                        expected_backend=cfg.EXTRACTION_BACKEND_VLLM,
+                        expected_layers=layers,
+                        expected_feature_sha=expected_hash,
+                        expected_record_sha=_lock_expected_hash_for_path(
+                            lock, f"data/crisis/processed/{name}.jsonl"
+                        ),
+                        require_sidecar=False,
+                        require_model_provenance=True,
+                        expected_coverage=(
+                            "clean" if name in (cfg.TRAIN_SPLIT, cfg.VAL_SPLIT) else "all"
+                        ),
+                    )
+                except (OSError, ValueError):
+                    ok = False
+                    break
+            if ok:
+                return datasets, {
+                    "source": "verified_cached_vllm_8layer_features",
+                    "features_dir": str(cached_dir),
+                    "layers": layers,
+                    "feature_hashes": {name: datasets[name]["feature_sha256"] for name in datasets},
+                }
     if lock.get("served_model") not in (None, cfg.SERVED_MODEL):
         raise ValueError("lock served_model does not match cfg.SERVED_MODEL")
     if str(args.vllm_model) != cfg.SERVED_MODEL:
@@ -578,6 +589,52 @@ def _load_or_extract_vllm_locked(args, lock, data_dir, records_dir):
             require_model_provenance=True,
             expected_coverage="clean" if name in (cfg.TRAIN_SPLIT, cfg.VAL_SPLIT) else "all",
         )
+    # Fresh vLLM features are trusted only after a probe-layer geometry check
+    # against locked HF/PEFT probes (guards wrong server layer/model config).
+    hf_probes_path = data_dir / "features" / f"{cfg.PROBES_SPLIT}.npz"
+    _verify_file_against_lock(lock, hf_probes_path)
+    hf_probes_rel = str(hf_probes_path.resolve().relative_to(cfg.PROJECT_ROOT.resolve()))
+    hf_probes = bl.load_feature_dataset(
+        data_dir / "features",
+        records_dir,
+        cfg.PROBES_SPLIT,
+        expected_backend=cfg.EXTRACTION_BACKEND_RESEARCH,
+        expected_layers=cfg.ALL_LAYER_IDS,
+        expected_feature_sha=_lock_expected_hash_for_path(lock, hf_probes_rel),
+        expected_record_sha=_lock_expected_hash_for_path(
+            lock, f"data/crisis/processed/{cfg.PROBES_SPLIT}.jsonl"
+        ),
+        require_sidecar=True,
+        require_model_provenance=True,
+        expected_coverage="all",
+    )
+    fresh_probes = datasets[cfg.PROBES_SPLIT]
+    if fresh_probes["record_indices"].tolist() != hf_probes["record_indices"].tolist():
+        raise ValueError("fresh vLLM probes row coverage differs from locked HF probes")
+    parity = {}
+    for layer in layers:
+        fresh_idx = list(fresh_probes["layers"]).index(int(layer))
+        hf_idx = list(hf_probes["layers"]).index(int(layer))
+        a = np.asarray(hf_probes["hidden"][:, hf_idx, :], dtype=np.float64)
+        b = np.asarray(fresh_probes["hidden"][:, fresh_idx, :], dtype=np.float64)
+        if a.shape != b.shape or not np.all(np.isfinite(a)) or not np.all(np.isfinite(b)):
+            raise ValueError(f"fresh vLLM parity invalid feature shape/finiteness at layer {layer}")
+        denom = np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1)
+        if np.any(denom <= 0):
+            raise ValueError(f"fresh vLLM parity zero-norm feature vector at layer {layer}")
+        cosines = np.sum(a * b, axis=1) / denom
+        mean_cos = float(cosines.mean())
+        min_cos = float(cosines.min())
+        if mean_cos < cfg.PARITY_VECTOR_MEAN_COS:
+            raise ValueError(
+                f"fresh vLLM feature parity failed at layer {layer}: mean cosine {mean_cos:.6f}"
+            )
+        parity[str(layer)] = {"mean_cosine": mean_cos, "min_row_cosine": min_cos}
+    extraction_manifest["fresh_vllm_vs_hf_probe_parity"] = parity
+    extraction_manifest["server_layer_assertion"] = {
+        "cli_vllm_server_layers": server_layers,
+        "matches_lock_layers": True,
+    }
     return datasets, extraction_manifest
 
 

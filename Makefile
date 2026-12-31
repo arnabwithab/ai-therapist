@@ -147,7 +147,7 @@ PHASE4_WORKERS ?= 4
 PHASE4_FEATURES_DIR ?= $(PHASE4_DATA_DIR)/features
 PHASE4_VARIANTS_DIR ?= $(PHASE4_DATA_DIR)/variants
 PHASE4_VLLM_FEATURES_DIR ?= $(PHASE4_DATA_DIR)/vllm_features
-PHASE4_BAKEOFF_FEATURES_DIR ?= data/crisis/features
+PHASE4_BAKEOFF_FEATURES_DIR ?= $(if $(wildcard data/crisis/features/cradle_train.npz),data/crisis/features,$(PHASE4_VLLM_FEATURES_DIR))
 PHASE4_PARITY_DIR ?= $(PHASE4_DATA_DIR)/parity
 PHASE4_PARITY_STAGE ?= all
 PHASE4_RECORDS_DIR ?= data/crisis/processed
@@ -183,7 +183,7 @@ phase4-sweep: ## Phase 4 P1: val-only layer curve, controls, bootstrap, variants
 	uv run --group crisis --group phase4 python -u -m src.crisis.phase4_sweep --mode sweep --records-dir $(PHASE4_RECORDS_DIR) --out-dir $(PHASE4_DATA_DIR) --variants-dir $(PHASE4_VARIANTS_DIR) --workers $(PHASE4_WORKERS) --bootstrap-reps $(BOOTSTRAP_REPS) $(if $(PHASE4_SKIP_CV),--skip-cv) $(if $(PHASE4_SKIP_MLP),--skip-mlp) $(if $(PHASE4_SKIP_PERMUTATIONS),--skip-permutations) $(if $(PHASE4_SKIP_VARIANTS),--skip-variants)
 
 phase4-lock: ## Phase 4 P1: write candidate_lock.json + sha256 from val curve outputs
-	uv run --group crisis --group phase4 python -m src.crisis.phase4_sweep --mode lock --out-dir $(PHASE4_DATA_DIR) --repo-root $(CURDIR) $(if $(PHASE4_INCLUDE_CANDIDATE_2),--include-candidate-2)
+	uv run --group crisis --group phase4 python -m src.crisis.phase4_sweep --mode lock --out-dir $(PHASE4_DATA_DIR) --variants-dir $(PHASE4_VARIANTS_DIR) --vllm-features-dir $(PHASE4_BAKEOFF_FEATURES_DIR) --repo-root $(CURDIR) $(if $(PHASE4_INCLUDE_CANDIDATE_2),--include-candidate-2)
 
 phase4-eval: ## Phase 4 P3: locked_eval (requires committed phase4_lock.sha256; needs crisis vLLM server for fresh layers)
 	uv run --group crisis --group phase4 python -u -m src.crisis.phase4_eval --records-dir $(PHASE4_RECORDS_DIR) --variants-dir $(PHASE4_VARIANTS_DIR) --vllm-url $(CRISIS_VLLM_URL) --vllm-model $(CRISIS_SERVED_MODEL) --vllm-server-layers $(CRISIS_LAYERS) --hidden-dir $(CRISIS_HIDDEN_DIR)

@@ -145,7 +145,7 @@ def test_build_report_markdown_includes_verdict_and_attempts(tmp_path):
     assert "locked_eval" in text
 
 
-def test_evaluate_test_bakeoff_runs_on_tiny_records():
+def test_evaluate_test_bakeoff_runs_on_tiny_records(tmp_path, monkeypatch):
     import re
 
     class Tok:
@@ -193,10 +193,11 @@ def test_evaluate_test_bakeoff_runs_on_tiny_records():
     candidate_scores = np.asarray(
         [0.9 if record["label"] else 0.1 for record in datasets[cfg.TEST_SPLIT]["records"]]
     )
+    unlock = _make_unlock(monkeypatch, tmp_path)
     result = ev.evaluate_test_bakeoff(
         datasets,
         Tok(),
-        unlock=_LOCKED,
+        unlock=unlock,
         candidate_scores_aligned=candidate_scores,
         vllm_datasets=datasets,
         reps=5,
@@ -218,9 +219,19 @@ def test_evaluate_test_bakeoff_runs_on_tiny_records():
     assert all(entry["test_metrics"]["auprc"] is not None for entry in random_probes["entries"])
 
 
-_LOCKED = cfg._issue_locked_eval_context(
-    {"phase4_code_commit": "0" * 40}, "test-lock", "test-attempt"
-)
+def _make_unlock(monkeypatch, tmp_path, lock=None):
+    lock = lock if lock is not None else {"phase4_code_commit": "0" * 40}
+    monkeypatch.setattr(cfg, "verify_candidate_lock", lambda **kwargs: (lock, "test-lock"))
+    return cfg.require_test_unlock(
+        "locked_eval",
+        stage="test",
+        data_dir=tmp_path / "unlock_data",
+        repo_root=tmp_path,
+        config_path=tmp_path / "cfg.py",
+        arms=["stub"],
+        details={},
+        _allow_test_paths=True,
+    )
 
 
 def _dataset(split, records, *, layers=(20,), dim=2, signal=True):
@@ -266,7 +277,8 @@ def _clean_split_records(split, n_pos=4, n_neg=4, start_dialogue=0):
     return rows
 
 
-def test_locked_helpers_require_unlock_and_candidate2_disabled():
+def test_locked_helpers_require_unlock_and_candidate2_disabled(tmp_path, monkeypatch):
+    unlock = _make_unlock(monkeypatch, tmp_path)
     with pytest.raises(cfg.Phase4LockError):
         ev.evaluate_test_curves(None, {})
     with pytest.raises(cfg.Phase4LockError):
@@ -275,7 +287,7 @@ def test_locked_helpers_require_unlock_and_candidate2_disabled():
         ev.evaluate_variant_test_metrics(None, None, None, {})
     with pytest.raises(cfg.Phase4LockError):
         ev.evaluate_candidate2_hf({"include_candidate_2": False}, {})
-    assert ev.evaluate_candidate2_hf({"include_candidate_2": False}, {}, unlock=_LOCKED) == {
+    assert ev.evaluate_candidate2_hf({"include_candidate_2": False}, {}, unlock=unlock) == {
         "status": "disabled_in_lock"
     }
     with pytest.raises(cfg.Phase4LockError):
@@ -321,7 +333,7 @@ def test_fresh_vllm_extraction_rejects_server_model_mismatch(tmp_path, monkeypat
         ev._load_or_extract_vllm_locked(args, lock, tmp_path, tmp_path)
 
 
-def test_evaluate_test_curves_uses_clean_test_rows_and_writes_payload(tmp_path):
+def test_evaluate_test_curves_uses_clean_test_rows_and_writes_payload(tmp_path, monkeypatch):
     val_records = _clean_split_records("cradle_val", start_dialogue=0)
     test_records = _clean_split_records("cradle_test", start_dialogue=100)
     test_records.append(
@@ -346,7 +358,8 @@ def test_evaluate_test_curves_uses_clean_test_rows_and_writes_payload(tmp_path):
         std=np.asarray([[1.0, 1.0]], dtype=np.float32),
     )
     out_path = tmp_path / "test_curve.json"
-    payload = ev.evaluate_test_curves(tmp_path, datasets, out_path=out_path, unlock=_LOCKED)
+    unlock = _make_unlock(monkeypatch, tmp_path)
+    payload = ev.evaluate_test_curves(tmp_path, datasets, out_path=out_path, unlock=unlock)
     assert payload["stage"] == "post_lock_test_curve"
     assert payload["n_test_clean"] == 8
     assert payload["layers"]["20"]["test_metrics"]["auroc"] == pytest.approx(1.0)
@@ -391,7 +404,8 @@ def test_evaluate_near_dup_test_sensitivity_uses_clean_test_rows(tmp_path, monke
         cfg.VAL_SPLIT: _dataset(cfg.VAL_SPLIT, val_records),
         cfg.TEST_SPLIT: _dataset(cfg.TEST_SPLIT, test_records),
     }
-    result = ev.evaluate_near_dup_test_sensitivity(datasets, tmp_path, unlock=_LOCKED)
+    unlock = _make_unlock(monkeypatch, tmp_path)
+    result = ev.evaluate_near_dup_test_sensitivity(datasets, tmp_path, unlock=unlock)
     assert result["status"] == "ran_test_only"
     assert result["n_test_clean"] == 8
     assert result["test_metrics"]["auroc"] is not None
@@ -507,7 +521,7 @@ def test_evaluate_variant_test_metrics_on_tiny_subset(tmp_path, monkeypatch):
             for path in lock_files
         },
     }
-    unlock = cfg._issue_locked_eval_context(lock, "test-lock", "test-attempt")
+    unlock = _make_unlock(monkeypatch, tmp_path, lock)
     payload = ev.evaluate_variant_test_metrics(
         data_dir, variants_dir, records_dir, datasets_hf, unlock=unlock
     )
@@ -525,7 +539,7 @@ def test_evaluate_variant_test_metrics_on_tiny_subset(tmp_path, monkeypatch):
     assert (data_dir / "variants_test_comparison.json").is_file()
 
 
-def test_evaluate_candidate2_hf_exploratory_with_vllm_comparison(tmp_path):
+def test_evaluate_candidate2_hf_exploratory_with_vllm_comparison(tmp_path, monkeypatch):
     layers = [12, 20, 22]
     train_records = _clean_split_records("cradle_train", n_pos=6, n_neg=6, start_dialogue=0)
     val_records = _clean_split_records("cradle_val", n_pos=6, n_neg=6, start_dialogue=50)
@@ -569,10 +583,11 @@ def test_evaluate_candidate2_hf_exploratory_with_vllm_comparison(tmp_path):
     vllm_scores = np.asarray(
         [0.9 if record["label"] else 0.1 for record in test_records], dtype=np.float64
     )
+    unlock = _make_unlock(monkeypatch, tmp_path)
     result = ev.evaluate_candidate2_hf(
         lock,
         datasets,
-        unlock=_LOCKED,
+        unlock=unlock,
         reps=5,
         data_dir=tmp_path,
         vllm_candidate_scores_aligned=vllm_scores,
@@ -633,6 +648,7 @@ def test_probe_report_computes_brier_reliability_and_frozen_probes(monkeypatch):
 def test_run_locked_eval_success_flow_writes_results_and_report(tmp_path, monkeypatch):
     root = tmp_path
     monkeypatch.setattr(cfg, "PROJECT_ROOT", root)
+    monkeypatch.setattr(cfg, "DEFAULT_DATA_DIR", root / "data" / "crisis" / "phase4")
     data_dir = root / "data" / "crisis" / "phase4"
     data_dir.mkdir(parents=True)
     records_dir = root / "data" / "crisis" / "processed"
@@ -656,8 +672,7 @@ def test_run_locked_eval_success_flow_writes_results_and_report(tmp_path, monkey
         "curve_sha256": cfg.sha256_file(curve_path),
         "pre_existing_feature_hashes": record_hashes,
     }
-    unlock = cfg._issue_locked_eval_context(lock, "test-lock", "attempt-1")
-    monkeypatch.setattr(cfg, "require_test_unlock", lambda *args, **kwargs: unlock)
+    monkeypatch.setattr(cfg, "verify_candidate_lock", lambda **kwargs: (lock, "test-lock"))
 
     def fake_load_or_extract(args, lock, data_dir_arg, records_dir_arg):
         return {
@@ -754,4 +769,4 @@ def test_run_locked_eval_success_flow_writes_results_and_report(tmp_path, monkey
     ]
     assert entries[-1]["event"] == "outcome"
     assert entries[-1]["lock_hash"] == "test-lock"
-    assert "attempt-1" in (data_dir / "report.md").read_text()
+    assert entries[0]["attempt_id"] in (data_dir / "report.md").read_text()

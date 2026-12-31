@@ -1833,12 +1833,33 @@ def write_candidate_lock(
     data_dir=cfg.DEFAULT_DATA_DIR,
     repo_root=cfg.PROJECT_ROOT,
     include_candidate_2=False,
+    variants_dir=None,
+    vllm_features_dir=None,
 ):
     """Build candidate_lock.json + hash sidecar from validated P1 val curve outputs."""
     import subprocess
 
     data_dir = Path(data_dir)
     repo_root = Path(repo_root)
+    variants_dir = Path(variants_dir) if variants_dir is not None else data_dir / "variants"
+    if vllm_features_dir is None:
+        candidates = [
+            repo_root / "data" / "crisis" / "features",
+            data_dir / "vllm_features",
+        ]
+        vllm_features_dir = next(
+            (
+                candidate
+                for candidate in candidates
+                if all(
+                    (candidate / basename).is_file()
+                    for basename in cfg.PREEXISTING_FEATURE_BASENAMES
+                )
+            ),
+            candidates[0],
+        )
+    else:
+        vllm_features_dir = Path(vllm_features_dir)
     curve_path = data_dir / "curve.json"
     if not curve_path.is_file():
         raise FileNotFoundError(f"curve.json not found: {curve_path}")
@@ -1982,11 +2003,7 @@ def write_candidate_lock(
     verify_manifest_input_record_hashes(
         subset_manifest, repo_root / "data" / "crisis" / "processed"
     )
-    for p0_name in (
-        "baseline_reproduction.json",
-        "bakeoff.json",
-        "parity/parity.json",
-    ):
+    for p0_name in cfg.P0_LOCK_FILES:
         if not (data_dir / p0_name).is_file():
             raise FileNotFoundError(f"required P0 artifact missing: {data_dir / p0_name}")
     p0_defs = {
@@ -2005,20 +2022,13 @@ def write_candidate_lock(
         "threshold_rule": cfg.CANDIDATE_THRESHOLD_RULE,
         "rq_rule": cfg.RQ_RULE,
         "tpr_at_fpr_rule": cfg.TPR_AT_FPR_RULE,
-        "p0_files_sha256": {
-            name: cfg.sha256_file(data_dir / name)
-            for name in (
-                "baseline_reproduction.json",
-                "bakeoff.json",
-                "parity/parity.json",
-            )
-        },
+        "p0_files_sha256": {name: cfg.sha256_file(data_dir / name) for name in cfg.P0_LOCK_FILES},
     }
     feature_hashes = {}
     paths_to_pin = []
     for name in cfg.PREEXISTING_FEATURE_BASENAMES:
         paths_to_pin.append(data_dir / "features" / name)
-        paths_to_pin.append(repo_root / "data" / "crisis" / "features" / name)
+        paths_to_pin.append(vllm_features_dir / name)
     for split in cfg.CRADLE_SPLITS:
         paths_to_pin.append(repo_root / "data" / "crisis" / "processed" / f"{split}.jsonl")
     paths_to_pin.append(repo_root / "data" / "crisis" / "processed" / "probes.jsonl")
@@ -2027,11 +2037,12 @@ def write_candidate_lock(
     paths_to_pin.append(data_dir / "curve_probes.meta.json")
     paths_to_pin.append(data_dir / cfg.CONTROL_SUBSET_MANIFEST_FILENAME)
     paths_to_pin.append(data_dir / "variants_comparison.json")
-    variants_dir = data_dir / "variants"
     paths_to_pin.append(variants_dir / "variant_specs.json")
     for filename in VARIANT_FEATURE_FILES.values():
         paths_to_pin.append(variants_dir / filename)
         paths_to_pin.append((variants_dir / filename).with_suffix(".meta.json"))
+    for p0_name in cfg.P0_LOCK_FILES:
+        paths_to_pin.append(data_dir / p0_name)
     for path in paths_to_pin:
         if not path.is_file():
             raise FileNotFoundError(f"lock input missing: {path}")
@@ -2399,6 +2410,8 @@ def run_lock(args):
         data_dir=args.out_dir,
         repo_root=args.repo_root,
         include_candidate_2=args.include_candidate_2,
+        variants_dir=args.variants_dir,
+        vllm_features_dir=args.vllm_features_dir or None,
     )
     print(
         json.dumps(
@@ -2418,6 +2431,7 @@ def _parser():
     parser.add_argument("--records-dir", default=str(cfg.RECORDS_DIR))
     parser.add_argument("--out-dir", default=str(cfg.DEFAULT_DATA_DIR))
     parser.add_argument("--variants-dir", default=str(DEFAULT_VARIANTS_DIR))
+    parser.add_argument("--vllm-features-dir", default="")
     parser.add_argument("--target-rows", type=int, default=cfg.CONTROL_SUBSET_TARGET_ROWS)
     parser.add_argument("--seed", type=int, default=cfg.CONTROL_SUBSET_SEED)
     parser.add_argument("--max-tokens", type=int, default=cfg.MAX_TOKENS)

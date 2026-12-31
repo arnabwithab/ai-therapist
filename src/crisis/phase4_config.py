@@ -424,6 +424,12 @@ PREEXISTING_FEATURE_BASENAMES = (
     "probes.npz",
 )
 
+P0_LOCK_FILES = (
+    "baseline_reproduction.json",
+    "bakeoff.json",
+    "parity/parity.json",
+)
+
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _HEX_COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 
@@ -484,12 +490,21 @@ def deterministic_random_layers(l_star):
     )
 
 
-_LOCKED_EVAL_TOKENS = set()
+_LOCKED_EVAL_TOKENS = {}
+
+
+def _lock_digest(lock):
+    return sha256_bytes(
+        json.dumps(lock, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    )
 
 
 def _issue_locked_eval_context(lock, lock_hash, attempt_id):
     token = secrets.token_hex(32)
-    _LOCKED_EVAL_TOKENS.add(token)
+    _LOCKED_EVAL_TOKENS[token] = {
+        "lock_hash": lock_hash,
+        "lock_digest": _lock_digest(lock),
+    }
     return {
         "attempt_id": attempt_id,
         "purpose": "locked_eval",
@@ -504,13 +519,18 @@ def validate_locked_eval_context(unlock):
     if not isinstance(unlock, dict):
         raise Phase4LockError("test-label metrics require a valid locked_eval unlock context")
     token = unlock.get("_unlock_token")
-    if not isinstance(token, str) or token not in _LOCKED_EVAL_TOKENS:
+    record = _LOCKED_EVAL_TOKENS.get(token) if isinstance(token, str) else None
+    if not isinstance(record, dict):
         raise Phase4LockError("test-label metrics require a valid locked_eval unlock context")
-    if unlock.get("purpose") != "locked_eval" or not unlock.get("lock_hash"):
+    if unlock.get("purpose") != "locked_eval" or unlock.get("lock_hash") != record.get("lock_hash"):
         raise Phase4LockError("test-label metrics require a valid locked_eval unlock context")
     lock = unlock.get("lock")
-    if not isinstance(lock, dict) or not isinstance(lock.get("phase4_code_commit"), str):
-        raise Phase4LockError("locked_eval context is missing verified lock metadata")
+    if (
+        not isinstance(lock, dict)
+        or not isinstance(lock.get("phase4_code_commit"), str)
+        or _lock_digest(lock) != record.get("lock_digest")
+    ):
+        raise Phase4LockError("locked_eval context is missing or altered verified lock metadata")
     return unlock
 
 
@@ -628,6 +648,20 @@ def validate_candidate_lock(lock):
         raise ValueError(
             "p0_bakeoff_definitions.controls must equal the pre-registered control models"
         )
+    p0_hashes = p0_defs.get("p0_files_sha256")
+    if not isinstance(p0_hashes, dict) or set(p0_hashes) != set(P0_LOCK_FILES):
+        raise ValueError(
+            "p0_bakeoff_definitions.p0_files_sha256 must cover all required P0 artifacts"
+        )
+    for p0_name in P0_LOCK_FILES:
+        _validate_hex(p0_hashes[p0_name], _HEX64_RE, f"p0_files_sha256[{p0_name}]")
+        if not any(
+            rel_path.endswith(p0_name) and digest == p0_hashes[p0_name]
+            for rel_path, digest in feature_hashes.items()
+        ):
+            raise ValueError(
+                f"p0_files_sha256[{p0_name}] must match a pinned pre_existing_feature_hashes entry"
+            )
     expected_near_duplicate = {
         "word_ngram": NEAR_DUP_WORD_NGRAM,
         "word_normalization": NEAR_DUP_WORD_NORMALIZATION,

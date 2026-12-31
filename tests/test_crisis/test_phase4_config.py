@@ -41,6 +41,9 @@ def _lock_payload(config_path, code_commit, feature_hashes):
         "candidate_2": None,
         "p0_bakeoff_definitions": {
             "controls": list(cfg.CONTROL_MODEL_NAMES),
+            "p0_files_sha256": {
+                name: feature_hashes[f"data/phase4/{name}"] for name in cfg.P0_LOCK_FILES
+            },
             "near_duplicate": {
                 "word_ngram": cfg.NEAR_DUP_WORD_NGRAM,
                 "word_normalization": cfg.NEAR_DUP_WORD_NORMALIZATION,
@@ -92,6 +95,7 @@ def _make_committed_lock(tmp_path, *, tracked_hash_file=False):
     config_path.parent.mkdir(parents=True)
     config_path.write_text("# test config\n", encoding="utf-8")
     feature_files = _feature_files()
+    feature_files.update({f"data/phase4/{name}": b"p0" for name in cfg.P0_LOCK_FILES})
     feature_hashes = {}
     for rel, content in feature_files.items():
         path = repo / rel
@@ -107,7 +111,7 @@ def _make_committed_lock(tmp_path, *, tracked_hash_file=False):
         text=True,
     ).stdout.strip()
     data_dir = repo / "data" / "phase4"
-    data_dir.mkdir(parents=True)
+    data_dir.mkdir(parents=True, exist_ok=True)
     lock = _lock_payload(config_path, commit, feature_hashes)
     lock_path = data_dir / cfg.CANDIDATE_LOCK_FILENAME
     lock_path.write_text(json.dumps(lock), encoding="utf-8")
@@ -225,6 +229,10 @@ def test_verify_candidate_lock_accepts_committed_lock_and_require_logs_hash(tmp_
     entry = json.loads((data_dir / cfg.ATTEMPTS_FILENAME).read_text().splitlines()[0])
     assert entry["lock_hash"] == lock_hash
     assert entry["arms"] == ["candidate_1"]
+    mutated = dict(result)
+    mutated["lock"] = {**result["lock"], "include_candidate_2": True}
+    with pytest.raises(cfg.Phase4LockError, match="altered verified lock metadata"):
+        cfg.validate_locked_eval_context(mutated)
 
 
 def test_verify_candidate_lock_accepts_tracked_hash_file_without_tracked_manifest(tmp_path):
