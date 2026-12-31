@@ -353,3 +353,79 @@ def test_write_curve_outputs_strips_private_keys_and_writes_probes(tmp_path):
     meta = json.loads((out / "curve_probes.meta.json").read_text())
     assert meta["npz_sha256"] == cfg.sha256_file(out / "curve_probes.npz")
     assert paths["curve_md"].is_file()
+
+
+class _SimpleTokenizer:
+    pad_token_id = 0
+    eos_token_id = 0
+
+    def apply_chat_template(self, messages, **kwargs):
+        return " ".join(m["content"] for m in messages)
+
+    def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
+        import re
+
+        spans = [(m.start(), m.end()) for m in re.finditer(r"\S+", text)]
+        ids = [i + 1 for i in range(len(spans))]
+        if return_offsets_mapping:
+            return {"input_ids": ids, "offset_mapping": spans}
+        return {"input_ids": ids}
+
+
+def test_compute_val_curve_and_outputs_on_tiny_synthetic_data(tmp_path):
+    rng = np.random.default_rng(0)
+    layers = [0, 12, 20, 26]
+    train_records = [_record(f"tr-p{i}", "train", i, 1, ["confirm"]) for i in range(6)] + [
+        _record(f"tr-n{i}", "train", 6 + i, 0) for i in range(6)
+    ]
+    val_records = [_record(f"va-p{i}", "val", i, 1, ["confirm"]) for i in range(4)] + [
+        _record(f"va-n{i}", "val", 4 + i, 0) for i in range(4)
+    ]
+    for row in train_records + val_records:
+        row["conversation"] = [
+            {"role": "user", "content": "risk crisis" if row["label"] else "calm hello"}
+        ]
+    train_hidden = rng.normal(scale=0.1, size=(12, len(layers), 4)).astype(np.float16)
+    val_hidden = rng.normal(scale=0.1, size=(8, len(layers), 4)).astype(np.float16)
+    for i, row in enumerate(train_records):
+        train_hidden[i, layers.index(12), 0] = 2.0 if row["label"] else -2.0
+        train_hidden[i, layers.index(20), 0] = 1.5 if row["label"] else -1.5
+    for i, row in enumerate(val_records):
+        val_hidden[i, layers.index(12), 0] = 2.0 if row["label"] else -2.0
+        val_hidden[i, layers.index(20), 0] = 1.5 if row["label"] else -1.5
+    datasets = {
+        cfg.TRAIN_SPLIT: {
+            "name": cfg.TRAIN_SPLIT,
+            "records": train_records,
+            "record_indices": np.arange(12, dtype=np.int64),
+            "hidden": train_hidden,
+            "layers": layers,
+        },
+        cfg.VAL_SPLIT: {
+            "name": cfg.VAL_SPLIT,
+            "records": val_records,
+            "record_indices": np.arange(8, dtype=np.int64),
+            "hidden": val_hidden,
+            "layers": layers,
+        },
+    }
+    result = sw.compute_val_curve(
+        datasets,
+        _SimpleTokenizer(),
+        bootstrap_reps=20,
+        include_cv=True,
+        include_mlp=False,
+        include_permutations=True,
+        progress=lambda _message: None,
+    )
+    assert len(result["layers"]) == 4
+    assert result["candidate_1"]["layer"] in layers
+    assert result["p2_L_star"]["layer"] in cfg.P2_INTERVENTION_LAYER_DOMAIN
+    assert set(result["controls"]) == set(cfg.CONTROL_MODEL_NAMES)
+    assert result["best_nuisance_model"] in cfg.NUISANCE_MODEL_NAMES
+    assert "planning_mde" not in result
+    assert result["emergence_band"]["layers"]
+    paths = sw.write_curve_outputs(result, tmp_path / "out")
+    assert paths["curve_json"].is_file()
+    assert paths["curve_md"].is_file()
+    assert paths["curve_probes_meta"]["layers"] == layers
