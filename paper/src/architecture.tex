@@ -1,0 +1,56 @@
+\documentclass[tikz,border=2pt]{standalone}
+\usepackage[T1]{fontenc}
+\usepackage{mathptmx}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds,calc}
+\begin{document}
+\begin{tikzpicture}[
+  font=\small,
+  >={Stealth[length=1.6mm]},
+  box/.style={draw, rounded corners=2pt, align=center, inner sep=3pt, fill=white,
+              minimum height=10mm, text width=27mm,
+              execute at begin node={\hyphenpenalty=10000\exhyphenpenalty=10000}},
+  store/.style={box, fill=black!8},
+  opt/.style={box, dashed},
+  lab/.style={font=\small\bfseries, anchor=south west, inner sep=1pt},
+  note/.style={font=\footnotesize\itshape, align=center, inner sep=1.5pt},
+  arr/.style={->, semithick},
+]
+\def\dx{38mm}
+% ---------------- online row (y = 0) ----------------
+\node[box] (browser) at (0,0) {Browser chat UI};
+\node[box] (svc) at (\dx,0) {Local service\\auth, profile, history};
+\node[opt] (gate) at (2*\dx,0) {Crisis probe gate\\[-1pt]{\footnotesize optional, default off}};
+\node[box] (prompt) at (3*\dx,0) {Prompt assembly\\[-1pt]{\footnotesize OARS + profile + faith\\[-2pt] + history + passages}};
+\node[store] (vllm) at (4*\dx,0) {vLLM on one GPU\\base model + LoRA};
+\node[box] (index) at (2.5*\dx,-17mm) {CPU embedder +\\[-1pt]{\footnotesize profile-gated, religion-tagged index}};
+
+\draw[arr] (browser) -- (svc);
+\draw[arr] (svc) -- (gate);
+\draw[arr] (gate) -- (prompt);
+\draw[arr] (prompt) -- (vllm);
+\draw[arr] (svc.south) |- node[pos=0.75, below, note]{message + profile} (index.west);
+\draw[arr] (index.east) -| node[pos=0.75, right, note]{passages} (prompt.south);
+\draw[arr] (vllm.south) -- ++(0,-21mm) -| node[pos=0.07, above, note]{streamed reply} (browser.south);
+% gate <-> vLLM hidden state, and flagged path back to the browser
+\draw[arr, dashed] ($(vllm.north)+(-7mm,0)$) -- ++(0,4mm) -| node[pos=0.25, above, note]{one hidden state} ($(gate.north)+(7mm,0)$);
+\draw[arr, dashed] ($(gate.north)+(-7mm,0)$) -- ++(0,8mm) -| node[pos=0.25, above, note]{flagged: fixed helpline reply + tap-to-call card} (browser.north);
+
+% ---------------- offline row ----------------
+\node[box] (data) at (\dx,29mm) {Public counseling corpora\\and preference pairs};
+\node[box] (post) at (2.5*\dx,29mm) {Post-training: SFT, \textbf{DPO},\\GRPO, SDPO, distillation};
+\node[store] (lora) at (4*\dx,29mm) {Frozen LoRA adapter\\(DPO)};
+\draw[arr] (data) -- (post);
+\draw[arr] (post) -- (lora);
+\draw[arr, thick] ($(lora.south)+(7mm,0)$) -- ($(vllm.north)+(7mm,0)$);
+
+\begin{scope}[on background layer]
+  \node[draw=black!35, fill=black!3, rounded corners=3pt, inner sep=4pt, fit=(data)(post)(lora)] (off) {};
+  \node[lab] at (off.north west) {Offline, once};
+  \coordinate (onlo) at ($(browser.south)+(0,-22mm)$);
+  \coordinate (onhi) at ($(gate.north)+(0,9mm)$);
+  \node[draw=black!35, fill=black!3, rounded corners=3pt, inner sep=4pt,
+        fit=(browser)(vllm)(index)(onlo)(onhi)] (on) {};
+  \node[lab] at (on.north west) {Online, per turn};
+\end{scope}
+\end{tikzpicture}
+\end{document}

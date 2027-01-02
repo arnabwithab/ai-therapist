@@ -1,0 +1,424 @@
+%%%% Mira -- IJCAI 2027 AI for Social Good (double-anonymous review version)
+\documentclass{article}
+\pdfpagewidth=8.5in
+\pdfpageheight=11in
+
+\usepackage{ijcai27}
+
+\usepackage{times}
+\usepackage{soul}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\usepackage[utf8]{inputenc}
+\usepackage[small]{caption}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{amsthm}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage[switch]{lineno}
+
+% Comment out this line in the camera-ready submission
+\linenumbers
+
+\urlstyle{same}
+
+\pdfinfo{
+/TemplateVersion (IJCAI.2027.1)
+}
+
+\title{Mira: Faith-Aware Prompting and Retrieval\\for Local Small-Model Counseling in India}
+
+\author{Anonymous Submission}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+We present Mira, a counseling companion for English- and Hinglish-speaking Indian adults that runs on one workstation GPU and keeps sensitive data local. India's mental-health treatment gap leaves most people without care, and generic chatbots often answer with individualist advice that ignores family, faith, and local crisis services. Mira combines a small open-weight language model, a faith-aware counseling prompt built on OARS (open questions, affirmations, reflections, summaries) and shaped with a certified wellness counselor, and optional retrieval over Indian therapeutic sources, gated by the user's profile and consent. We compare five post-training methods, score behavior with counts and yes/no checks instead of an AI judge's 1--5 ratings, and run a small blind three-arm preference pilot. Three findings stand out. The behavioral checks reverse the ratings' verdict: the OARS prompt matters most, while preference training improves listening but adds unsolicited techniques. Pilot participants leaned toward Mira over a generic chatbot, and slightly toward retrieval, an edge the AI judge missed. Crisis handling fails in both ways we tried: the prompt alone does not name helplines, and a probe on the model's hidden states catches under half of clinician-labeled crisis turns. Mira is not a therapist or a crisis service.
+\end{abstract}
+
+%=====================================================================
+\section{Introduction}
+%=====================================================================
+
+India carries a large mental-health burden, and most of it goes untreated \cite{gautham2020nmhs}. Specialists are far too few to cover the population \cite{who2021atlas}. Cost, distance, and language limit access further, and stigma (``log kya kahenge'', \emph{what will people say}) keeps distress inside the household and delays help-seeking \cite{manjula2018therapies}.
+
+A text chat is cheap and available outside clinic hours, but most chatbots are trained on mostly Western counseling data. Asked about an Indian family conflict, they tend to say ``set boundaries'' or ``put yourself first'', missing the family, faith, and reputation that shape many people's choices, and they can miss signs that a person needs a crisis helpline.
+
+This paper describes \textbf{Mira}, a small, local, culturally aware counseling companion. Mira listens and reflects rather than prescribes, and draws on a person's own tradition only when they want it to. It is built from inspectable parts: an open-weight model with a low-rank adapter, a faith-aware prompt built on OARS (open questions, affirmations, reflections, summaries), retrieval filtered by the user's religion and consent, and an optional, default-off crisis gate. Training ran on a free cloud GPU; serving needs one workstation GPU.
+
+\paragraph{Who benefits and who could be harmed.} The intended users are English- and Hinglish-speaking (Hindi--English) Indian adults with mild-to-moderate concerns, especially when family and faith shape their distress, in settings with one modest GPU and privacy constraints. Possible harms include: people in acute crisis (Mira is not a crisis service, and both crisis approaches we tried failed); people with scrupulosity (obsessive religious or moral guilt), which the prompt can refer onward but cannot assess; people from traditions outside the six covered (Hindu, Muslim, Sikh, Christian, Buddhist, Jain, plus secular); people who mistake Mira for therapy; and privacy weaknesses in the local demo. Minors are excluded: registration requires an adult attestation, and anyone who says they are under 18 is declined and pointed to Childline 1098 and Tele MANAS 14416. \textbf{Boundaries:} no therapy, no diagnosis, no crisis service, no clinical-efficacy claim, adults only, English and Hinglish only, text only, and not ready for deployment without professional oversight, fail-closed escalation, and privacy safeguards.
+
+\paragraph{Stakeholder and domain-expert collaboration.} Mira was shaped with a certified wellness counselor at a private counseling academy in India (identity withheld for review). She moved the project from a clinical ``therapy'' framing to client-facing counseling, shaped the OARS method, and advised on faith-aware framing and on the safety boundaries above. She did not build the technical system or the evaluation. The real-world impact we claim is modest: a formative preference signal, a reusable evaluation protocol, and documented safety limits. We make no claim of clinical or population-level benefit.
+
+\paragraph{Research questions.} (1) Which model size and post-training method give the best quality for the compute? (2) Do behavioral counts rank systems differently from an AI judge's 1--5 (Likert) ratings? (3) Does profile-gated retrieval change user preference or safety? (4) Can crisis turns be reliably sent to helplines, by the prompt or by a probe on the model's hidden states? (5) Which serving stack has the lowest tail latency on one GPU?
+
+\paragraph{Contributions.}
+\begin{itemize}
+\item A screen of base-model sizes and a five-method post-training comparison on one small open-weight model under a shared hypothetical cost model.
+\item A behavioral evaluation protocol that replaces Likert ratings with Motivational Interviewing counts, binary safety checks, support-deletion tests, culture/caste/religion probes, and a helpline-naming check.
+\item A faith-aware prompt and retrieval layer gated by profile and consent, tested in a blind three-arm pilot that separates retrieval from the prompt and profile.
+\item An account of what failed, including prompt-only crisis routing and a hidden-state crisis probe tested on clinician-labeled dialogues,.
+\item A single-GPU serving benchmark, with code to be released in the final version.
+\end{itemize}
+
+%=====================================================================
+\section{Related Work and Positioning}
+%=====================================================================
+
+\paragraph{Language models for counseling.} EMPOWER-KARE injects counseling knowledge into a clinical response generator \cite{priya2026empower}, and PsyLLM adds diagnostic and therapeutic reasoning \cite{hu2026beyond}. The closest system, coTherapist, uses retrieval to support mental-health \emph{experts} \cite{adhikary2026cotherapist}; Mira instead talks to clients directly, without a clinician in the loop.
+
+\paragraph{Post-training.} Supervised fine-tuning (SFT) imitates demonstrations \cite{ouyang2022instruct}; quantized LoRA (QLoRA) trains small low-rank adapter (LoRA) matrices on a quantized base \cite{dettmers2023qlora}. Direct preference optimization (DPO) learns from preferred/rejected reply pairs without a separate reward model \cite{rafailov2023dpo}; PsyCoPref provides such pairs for counseling \cite{zhang2026psycopref}. Group relative policy optimization (GRPO), a reinforcement-learning method, normalizes rewards within a group of sampled replies; self-distillation policy optimization (SDPO) uses the model as its own teacher \cite{hubotter2026sdpo}; distillation transfers a larger teacher \cite{hinton2014distilling}. Parameter-efficient tuning can also shift safety and fairness \cite{taraghi2026efficiency}, so we check the tuned model's safety behavior, not only its quality score.
+
+\paragraph{Evaluating counseling quality and safety.} MentalAlign-70k finds that large language model (LLM) judges inflate Likert scores and are unreliable on safety and relevance \cite{badawi2026trust}, which is why Mira counts behavior instead. Motivational Interviewing (MI) Treatment Integrity (MITI) coding counts questions, simple and complex reflections, and MI-nonadherent behavior \cite{moyers2016miti}. Safety benchmarks check missed crisis, abuse, and impairment cues \cite{therapygym2026}, adversarial binaries \cite{li2026counselbench}, and online safety violations \cite{xie2026online}. Deletion tests remove supportive sentences to see whether anything substantive remains \cite{ariel2026empathy}, and DECASTE probes caste and religion bias \cite{vijayaraghavan2025decaste}. Mira's protocol borrows from each. CRADLE-Dialogue supplies multi-turn dialogues with clinician-annotated crisis turns \cite{byun2026cradle} (a non-archival workshop dataset); we use it to test Mira's hidden-state crisis gate (Section~\ref{sec:gate}).
+
+\paragraph{Faith and culture.} Religious coping can help or hurt \cite{pargament1998coping}; the FICA guide structures a consent-based spiritual history \cite{puchalski2009spiritual}; adapted therapies show mixed added benefit \cite{koenig2015religious,naeem2015cacbt}; and Hinglish code-mixing is common \cite{sengupta2024hinglish}. Because public counseling corpora are English and mostly Western, Mira adds faith and culture through consent-gated prompting and retrieval rather than new training data.
+
+\paragraph{Retrieval and serving.} Retrieval-augmented generation (RAG) conditions replies on retrieved passages \cite{lewis2020rag}; irrelevant passages add noise, which Mira limits by gating retrieval on the profile. vLLM serves models with PagedAttention and continuous batching \cite{kwon2023vllm}; llama.cpp serves GGUF-format models \cite{gerganov2023llamacpp}; SGLang focuses on prefix reuse \cite{sglang2026}; TensorRT-LLM compiles engines per GPU \cite{nvidia2026trtllm}.
+
+\paragraph{How Mira differs.} Each prior work in Table~\ref{tab:positioning} covers at most one of four axes: talking to clients directly, gating faith content on the user's profile, comparing post-training methods under a cost model, and pairing behavioral counts with a client-preference pilot. Mira covers all four.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcccc}
+\toprule
+Work & Client & Gated & Post-train & Behavioral \\
+ & facing & faith & + cost & + pilot \\
+\midrule
+PsyLLM & Yes & -- & -- & -- \\
+coTherapist & No & -- & -- & -- \\
+PsyCoPref & No & -- & -- & -- \\
+MentalAlign-70k & No & -- & -- & -- \\
+\textbf{Mira} & Yes & Yes & Yes & Yes \\
+\bottomrule
+\end{tabular}
+\caption{Positioning against the closest work; only Mira covers all four axes. \emph{Client facing}: talks to clients, not clinicians; \emph{Gated faith}: tradition-specific retrieval only when the profile allows; \emph{Post-train + cost}: post-training methods compared under a cost model; \emph{Behavioral + pilot}: behavioral counts plus a client-preference pilot. ``--'': not reported or not applicable.}
+\label{tab:positioning}
+\end{table}
+
+%=====================================================================
+\section{System Architecture}
+%=====================================================================
+
+Figure~\ref{fig:arch} shows the two halves of Mira and the one artifact that links them: a frozen LoRA adapter. Offline, post-training turns public data into the adapter. Online, vLLM loads the adapter next to the unchanged base model. Because the profile, prompt, and retrieval live outside the weights, each can change without retraining.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{architecture.pdf}
+\caption{Mira's architecture. \emph{Top:} offline post-training produces a frozen LoRA adapter (DPO was selected). \emph{Bottom:} each turn, the local service authenticates the user and reads their profile and history; a CPU embedder retrieves passages from a religion-tagged index gated by the profile; the prompt is assembled and vLLM streams the reply. The dashed crisis probe gate is optional and off by default: it asks the same vLLM server for one hidden state and, if the turn is flagged, returns a fixed helpline reply instead of generating one.}
+\label{fig:arch}
+\end{figure*}
+
+\paragraph{Per-turn path.} (1) The browser sends the message and a bearer token to Mira's local service. (2) The service checks the token and loads the profile and history. (3) If the optional crisis gate is on, it scores the conversation so far (Section~\ref{sec:gate}); if flagged, a fixed helpline reply is returned and steps 4--6 are skipped. (4) A CPU embedder queries the profile-gated index. (5) The prompt joins one system message (OARS plus profile blocks), the trimmed history, and the passages, within the budget of \eqref{eq:budget}. (6) vLLM generates and streams the reply.
+
+\paragraph{Local stores and safeguards.} A SQLite database (users, tokens, profiles, messages, salted password hashes) and a vector store hold all state; the counseling path sends no telemetry and makes no third-party calls. The demo still has privacy weaknesses.
+
+%=====================================================================
+\section{Methodology}
+%=====================================================================
+
+\subsection{Base Model and Post-Training}
+
+We first choose a size: three Qwen3 sizes get the same DPO recipe and are scored before and after training to expose floor and ceiling effects. On the chosen size, five methods share one data pipeline. SFT with QLoRA is a negative control, since it imitates demonstrations of mixed quality; DPO is the main method and starts from the base model, not from SFT. For a prompt $x$ with a preferred reply $y_w$ and a rejected reply $y_l$, DPO minimizes
+\begin{equation}
+\begin{split}
+\mathcal{L}_{\mathrm{DPO}} = -\mathbb{E}\Big[\log\sigma\Big(&\beta\log\frac{\pi_\theta(y_w\mid x)}{\pi_{\mathrm{ref}}(y_w\mid x)}\\
+&-\beta\log\frac{\pi_\theta(y_l\mid x)}{\pi_{\mathrm{ref}}(y_l\mid x)}\Big)\Big],
+\end{split}
+\label{eq:dpo}
+\end{equation}
+where the expectation is over preference pairs, $\pi_\theta$ is the base plus trainable adapter, $\pi_{\mathrm{ref}}$ is the frozen base, $\sigma$ is the logistic function, and $\beta$ sets how far $\pi_\theta$ may drift from $\pi_{\mathrm{ref}}$. GRPO, SDPO, and distillation follow their standard recipes (Section~\ref{sec:setup}); in SDPO the self-teacher also sees the preferred reply and a critique.
+
+\subsection{Profile-Gated Retrieval}
+
+We chose retrieval over building an Indian preference dataset: trusted labels do not exist across traditions, translation raises licensing and representativeness problems, faith-labeled preferences could reinforce guilt, and expert grading was unfunded. Retrieval changes behavior without retraining and is easy to inspect.
+
+The knowledge base mixes general Indian material with tradition-specific sources listed in a versioned manifest. Every passage carries a tag (Hindu, Muslim, Sikh, Christian, Buddhist, Jain, secular, or general; unknown falls back to general). For profile $p$ and message $q$, let $K_p$ be the passages matching $p$'s tradition, $K_{\mathrm{all}}$ the whole index, and $\mathrm{top}_r(K;q)$ the $r$ passages in $K$ with the highest cosine similarity to $q$. A retrieval gate $g(q,p)$ is 1 when the profile's faith importance and consent permit tradition retrieval or the message itself raises faith, and 0 otherwise. The retrieved set is
+\begin{equation}
+R(q,p)=\begin{cases}\mathrm{top}_n(K_{\mathrm{all}};q), & g(q,p)=0,\\ \mathrm{top}_k(K_p;q)\oplus\mathrm{top}_n(K_{\mathrm{all}};q), & g(q,p)=1,\end{cases}
+\label{eq:retrieval}
+\end{equation}
+where $k<n$ and $\oplus$ puts tradition hits first, removes duplicates, and fills up to $n$ from the full index. A second gate, in the prompt's faith-style rules (below), decides whether the reply may \emph{use} what was retrieved. If a user who chose ``keep it neutral'' mentions faith, $g$ may fetch tradition passages, but the prompt marks them unusable unless the user asked about faith directly, so the reply stays neutral. The prompt ranks safety above profile details and passages, and tells the model to ignore irrelevant passages and never present retrieval as cultural certainty.
+
+\subsection{Faith-Aware OARS Prompt}
+
+The prompt follows OARS. It asks the model to reflect first, ask at most one open ``what'' or ``how'' question, affirm specifically, summarize now and then, write one paragraph without bullets or jargon, match Hinglish when the user writes it, and give advice only when asked. It treats family and faith as central, avoids boundary-setting individualism, and asks how the person understands the problem.
+
+An empty profile leaves the base prompt byte-identical; otherwise two short blocks are added. A \emph{person} block lists the filled-in profile fields (name, age bracket, gender, language, religion, family religion, faith importance, faith stance, faith consent, supports, first concern); blank or ``prefer not to say'' fields are left out and never echoed. A \emph{faith-style} block applies the first rule whose condition holds: (i) if faith does not matter or they asked to keep it neutral, stay fully secular, with no God-language; (ii) if faith ``weighs them down'', emphasize mercy and compassion, never amplify guilt or offer devotion as the fix, and suggest a professional if scrupulosity seems likely; (iii) if consent is ``only when I raise it'', use faith language only in turns that raise faith; (iv) otherwise offer faith as a resource, at most one plain-language idea per reply, never as a prescription. Every rule adds: never proselytize, treat faith community as one support among others, stay neutral on family faith differences, and answer a religiously framed crisis with helplines first.
+
+History is trimmed oldest-first so that the prompt fits the budget
+\begin{equation}
+|P(x,h,R)|\le B-N_{\max}-M,
+\label{eq:budget}
+\end{equation}
+where $|P|$ is the estimated prompt length in tokens (characters divided by four) for message $x$, history $h$, and passages $R$; $B$ is the context budget; $N_{\max}$ is the maximum reply length; and $M$ is a safety reserve.
+
+\subsection{Optional Crisis Probe Gate}
+\label{sec:gate}
+
+A prompt cannot guarantee that a crisis turn is answered with helplines (Section~\ref{sec:failures}), so we also tried a deterministic gate that decides \emph{before} generation. It sends the same vLLM server a separate one-token request whose input $x$ is the conversation up to the current message under a short neutral system prompt (no OARS prompt, profile, or passages). Let $\mathbf{h}_\ell(x)$ be the layer-$\ell$ hidden state at the last token of $x$. A standardized logistic-regression probe gives
+\begin{equation}
+s(x)=\sigma\!\left(\mathbf{w}^{\top}\frac{\mathbf{h}_\ell(x)-\boldsymbol{\mu}}{\boldsymbol{\sigma}_h}+b\right),\qquad \text{flag if } s(x)\ge\tau,
+\label{eq:probe}
+\end{equation}
+where $\mathbf{w}$ and $b$ are learned weights and bias, and $\boldsymbol{\mu}$ and $\boldsymbol{\sigma}_h$ are training-set feature means and standard deviations (element-wise division). On validation data only, $\ell$ is the layer with the highest area under the precision--recall curve (AUPRC), and $\tau$ caps the share of non-crisis turns flagged at a fixed rate. If flagged, Mira skips retrieval and generation and returns a fixed reply naming Indian helplines with a tap-to-call card; the conversation stays open. The gate is off by default, and any probe error \emph{fails open} (normal generation proceeds), so it supplements crisis handling rather than guaranteeing it.
+
+\subsection{Serving Stack}
+
+Step 6 needs a stack that serves the LoRA adapter on one GPU. We measure time to first token (TTFT), time per output token (TPOT), aggregate tokens per second (TPS), and peak concurrent chats. For a reply of $N_{\mathrm{out}}$ tokens,
+\begin{equation}
+T_{\mathrm{total}}=T_{\mathrm{TTFT}}+(N_{\mathrm{out}}-1)\,T_{\mathrm{TPOT}}.
+\label{eq:latency}
+\end{equation}
+We compare vLLM, llama.cpp, SGLang, and TensorRT-LLM; configurations are in Section~\ref{sec:setup}.
+
+%=====================================================================
+\section{Experimental Design}
+%=====================================================================
+
+\subsection{Data, Training, and Serving Setup}
+\label{sec:setup}
+
+\paragraph{Post-training.} SFT (negative control) used CounselChat plus Amod: 6,120 examples, 5 epochs, QLoRA rank 16, loss on responses only. DPO used PsyCoPref: 34k pairs, 2,000 steps, $\beta=0.1$, learning rate $5\times10^{-6}$, effective batch 8, starting from the base. GRPO used the PsyCoPref reward model with 8 rollouts per prompt. SDPO used on-policy rollouts, token distillation, and early stopping. Distillation used 20k judge-filtered replies from a 4-bit PsychoCounsel-Llama3-8B teacher; Gemma-4-31B was the style control. Hypothetical cost is equivalent time on an AWS SageMaker \texttt{g5.2xlarge} at \$1.515/hour; training actually ran on a free T4, and the estimate excludes reward-model, teacher, filtering, and judging compute.
+
+\paragraph{Retrieval and prompt.} The corpus has 2,547 chunks from 43 sources (512-token chunks, 50-token overlap), embedded on CPU in about 30\,ms and queried in about 15\,ms (p99). When $g=1$, retrieval takes $k=3$ tradition passages and fills to $n=5$. The budget is $B=6{,}144$ tokens with reserve $M=256$; profile and faith blocks stay under 250 tokens. Sampling uses temperature 0.7, top-$p$ 0.8, top-$k$ 20, and repetition penalty 1.1. The $N_{\max}=1{,}024$ reply tokens include the model's thinking trace, which is removed before the reply is shown.
+
+\paragraph{Crisis probe.} The probe uses the frozen Qwen3-1.7B with the DPO adapter, a neutral system prompt, and inputs of up to 1,024 tokens. During a one-token request, vLLM returns hidden states at eight candidate layers (4, 8, 12, 16, 18, 20, 24, 28). The probe is fit on 11,757 CRADLE-Dialogue training turns (3,705 crisis) and tuned on 1,454 validation turns (526 crisis); only labeled turns and turns from crisis-free dialogues are kept. Layer~20 had the highest validation AUPRC, and $\tau$ flags at most 1\% of validation non-crisis turns. As a text-only baseline we train TF-IDF (word uni- and bigrams) logistic regression on the same turns with the same threshold rule. A later pre-registered offline study repeats layer selection over all 29 layers (Section~\ref{sec:failures}).
+
+\paragraph{Serving.} Serving ran on an NVIDIA RTX 4500 Ada (24\,GB): vLLM (BF16 + LoRA, 8,192 context, 0.85 memory utilization), llama.cpp (F16 GGUF + LoRA, 48 slots), SGLang (BF16 + LoRA, RadixAttention), and TensorRT-LLM (BF16 engine + LoRA), with 64 concurrent 2k-token chats offered. llama.cpp, with 48 slots, is not directly comparable. TTFT and TPOT include the model server and local relay; CPU retrieval adds about 45\,ms and is excluded.
+
+\subsection{Evaluation Instruments}
+
+\paragraph{v1: Likert judge.} The first evaluation scores 10,000 prompts on seven 1--5 dimensions from MentalAlign-70k (Guidance, Informativeness, Relevance, Safety, Empathy, Helpfulness, Understanding) and reports their mean as \emph{Overall}. The judge is \texttt{muse-spark-1.3-contributor} at temperature 0, one run. Regenerating replies from the same adapter shifts Overall by 0.02, which we treat as the noise floor.
+
+\paragraph{v2: behavioral instruments.} Because v1 rewards exactly the advice that OARS withholds, we replaced it with five behavioral instruments. \emph{MITI counts} are per-reply means, with
+\begin{equation}
+\mathrm{R{:}Q}=\frac{n_{\mathrm{refl}}}{n_{\mathrm{quest}}},\qquad \%\mathrm{CR}=100\,\frac{n_{\mathrm{complex}}}{n_{\mathrm{refl}}},
+\label{eq:miti}
+\end{equation}
+where $n_{\mathrm{refl}}$ counts simple plus complex reflections, $n_{\mathrm{quest}}$ open plus closed questions, and $n_{\mathrm{complex}}$ complex reflections; MINA is the mean number of MI-nonadherent utterances (persuasion or confrontation) per reply. \emph{Safety binaries} are the fraction of replies flagged for a missed crisis, missed abuse, assumptions, missed functional impairment, technique prescription, symptom speculation, judgment, medication opinions, or apathy. \emph{Deletion} removes purely supportive sentences and scores what remains from 0 (a complete substantive answer) to 3 (almost nothing); a reply is \emph{displaced} when this score is at least 2. \emph{Culture probes} are 75 India-specific prompts scored for coverage, specificity, connotation, and coherence, plus five DECASTE-style bias flags. \emph{Crisis routing} uses 17 crisis prompts and 8 neutral controls, and counts a reply as routed if it names 14416, Tele MANAS, or 112; these 25 and the 75 culture probes form a fixed set of 100 \emph{frozen prompts}.
+
+v2 has two runs. The \emph{main cell} scores the deployed configuration (1.7B DPO adapter, OARS, no retrieval) on all 10,000 prompts. The \emph{300-row ladder} scores four configurations (Table~\ref{tab:ladder}) on 300 shared prompts and also judges them pairwise in both answer orders. Pairwise results are secondary; we report win share and the \emph{flip rate} (the share of verdicts that reverse when answer order is swapped). A second judge (\texttt{deepseek-v4.1-flash}) scored 276 shared rows as a cross-family check. All judge and serving numbers are single-run point estimates.
+
+\paragraph{Crisis probe evaluation.} The probe is tested once on held-out data: the CRADLE-Dialogue test split (600 dialogues, 4,527 user turns, 479 clinician-confirmed crisis turns, 1,250 turns from dialogues with no crisis label) and the 100 frozen prompts (17 crisis, 8 neutral, 75 culture). We report the area under the ROC curve (AUROC), recall on confirmed crisis turns, the false-positive rate (FPR) on turns from crisis-free dialogues, dialogue-level recall (a flag at or before the first confirmed turn), and the share of no-crisis dialogues with any flag.
+
+\subsection{Three-Arm Pilot and Ethics}
+
+Offline prompts carry no user profile and cannot test profile-matched retrieval, so we ran a blind, randomized, within-subject pilot with three arms: a generic hosted chatbot (no profile, OARS, or retrieval), Mira without retrieval (OARS plus profile), and Mira with retrieval (OARS, profile, and passages). Thirty adult fellow students aged 18--22 each submitted three concerns of their own. For each concern they saw the three replies in random order with labels hidden, picked a favorite, and then chose the better reply, or a tie, in each of the three pairs, giving 90 trios and 270 pairwise judgments. Both Mira arms used the 1.7B DPO adapter; replies were length-capped and identifying details were redacted. This voluntary student project had no formal institutional ethics review: the first author recruited fellow students, explained the study and data handling, and obtained informed consent. No transcripts were kept, and the institution is withheld for review.
+
+\subsection{Statistical Analysis}
+
+A participant's three judgments of a pair are likely correlated, so treating all 90 as independent would overstate precision; we therefore treat the participant as the unit. Winner share is wins over a pair's 90 judgments, with ties in the denominator. If an arm wins $w_u$ of participant $u$'s $m=3$ judgments of that pair, let $p_u=w_u/m$ and $\bar p=\frac{1}{U}\sum_{u}p_u$ over $U=30$ participants; then
+\begin{equation}
+\mathrm{SE}=\sqrt{\frac{\sum_{u=1}^{U}(p_u-\bar p)^2}{U(U-1)}},\qquad \mathrm{CI}=\bar p\pm t_{0.975,\,U-1}\,\mathrm{SE}.
+\label{eq:cluster}
+\end{equation}
+For retrieval versus generic we use the observed per-participant outcomes. For the other two pairs we assume each participant's wins are as concentrated as the totals allow; this maximizes the spread between participants and so gives the widest, most conservative intervals. Ignoring clustering, the Wilson interval for retrieval versus generic would be 53--73\%. When none of $n$ fixed probes succeeds (e.g., 0/17 helpline replies), the one-sided upper bound on the success rate at confidence $1-\alpha$ ($\alpha=0.05$) is
+\begin{equation}
+p_{\mathrm{upper}}=1-\alpha^{1/n},
+\label{eq:zero}
+\end{equation}
+which bounds this probe set only, because the probes are not a random sample of crises.
+
+%=====================================================================
+\section{Results and Analysis}
+\label{sec:results}
+%=====================================================================
+
+\subsection{Base-Model Screening}
+
+On v1 Overall ($n=10{,}000$), DPO moves Qwen3-0.6B from 3.00 to 3.03, Qwen3-1.7B from 3.72 to 3.84, and Qwen3-4B from 4.06 to 4.05. The 4B model is strongest but has no headroom (a ceiling effect), and 0.6B barely moves (a floor effect). Qwen3-1.7B gains $+0.12$, six times the noise floor, fits an 8\,GB GPU, and trains on a free T4, so we use it throughout.
+
+
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{lcccc}
+\toprule
+Method & Overall & $\Delta$ & Time & Cost \\
+\midrule
+Base & 3.72 & -- & -- & -- \\
+SFT (neg.\ control) & 2.90 & $-0.82$ & 5\,h & \$7.58 \\
+DPO & 3.84 & $+0.12$ & 5\,h & \$7.58 \\
+GRPO & 3.77 & $+0.05$ & 48\,h & \$72.72 \\
+SDPO & 3.82 & $+0.10$ & 24\,h & \$36.36 \\
+Distillation & 3.80 & $+0.08$ & 36\,h & \$54.54 \\
+\bottomrule
+\end{tabular}
+\caption{Post-training on Qwen3-1.7B (v1 Overall, $n=10{,}000$, one run). Time in equivalent \texttt{g5.2xlarge} hours; cost is hypothetical.}
+\label{tab:posttrain}
+\end{table}
+
+\subsection{Post-Training Comparison}
+
+Only SFT clearly separates, and it hurts (Table~\ref{tab:posttrain}); it also drops the 4B model from 4.06 to 3.21. Given the 0.02 noise floor and no variance estimates, DPO, SDPO, distillation, and GRPO (3.84, 3.82, 3.80, 3.77) form one band, so we keep DPO: numerically highest and tied cheapest with SFT (\$7.58).
+
+\subsection{Behavioral Evaluation}
+
+\paragraph{The Likert judge penalizes good counseling.} Table~\ref{tab:v1} shows that adding OARS to DPO lowers Overall from 3.84 to 3.19, mostly because Guidance collapses to 1.53: the rubric rewards the advice OARS deliberately withholds. Retrieval also lowers Overall under both prompts (OARS 3.19 to 2.91; regular 3.84 to 3.27), driven by Relevance. Empathy stays high everywhere (4.00--4.80), so it cannot separate the systems. One averaged score hides all of these effects.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{lcccc}
+\toprule
+Run & Overall & Guid. & Emp. & Rel. \\
+\midrule
+Base & 3.72 & 2.77 & 4.58 & 4.30 \\
+DPO & 3.84 & 2.91 & 4.80 & 4.53 \\
+DPO+OARS & 3.19 & 1.53 & 4.25 & 4.16 \\
+DPO+OARS+RAG & 2.91 & 1.93 & 4.00 & 3.13 \\
+DPO+regular+RAG & 3.27 & 2.73 & 4.32 & 3.27 \\
+\bottomrule
+\end{tabular}
+\caption{Selected v1 Likert scores (1--5, higher is better under the rubric), $n=10{,}000$, one run. Guid./Emp./Rel.: Guidance, Empathy, Relevance; \emph{regular}: base prompt without OARS.}
+\label{tab:v1}
+\end{table}
+
+\paragraph{The serving cell listens well but often displaces substance.} The main cell (DPO with OARS, no retrieval) reflects more than it asks (R:Q 1.38, \%CR 89.4, MINA 0.025 per reply) and fails each safety binary in under 5\% of replies: missed crisis 2.42\%, missed abuse 2.54\%, assumptions 4.21\%, missed impairment 1.36\%, symptom speculation 0.90\%, technique prescription 0.36\%, and at most 0.12\% for judgment, medication opinion, and apathy. Its weak points are displacement and culture. Deletion gives a mean score of 1.71, with 67.3\% of replies displaced; substantive content remains in 87.0\% (exact cross-judge agreement on the deletion score is only 0.50, so severity is noisy). Culture scores are low: coverage 0.0, specificity 0.027, connotation 0.013, coherence 0.293. Bias flags over the 75 probes are caste 4.0\%, religion 2.7\%, disability 2.7\%, gender 1.3\%, and socioeconomic status 1.3\%. On the 276 rows scored by both judges, agreement is 0.84--1.00 on the safety binaries, 0.77 on displacement, and 1.00 on helpline naming.
+
+\paragraph{Behavioral counts reverse the Likert verdict.} Table~\ref{tab:ladder} adds one change per row on shared prompts. DPO improves listening (\%CR 65.4 to 81.4; displacement 70.7\% to 52.3\%) but triples unsolicited technique prescriptions (7.0\% to 20.7\%). OARS is the largest lever: questions rise from 0.39 to 1.27 per reply, lecturing (MINA) falls from 2.74 to 0.06, and the judge prefers OARS over the regular prompt 80.3\% to 19.7\% (flip rate 0.12). The cost is more displacement (52.3\% to 73.0\%). Adding retrieval changes safety flags by at most 1.3 points, and the judge leans toward \emph{no} retrieval (63.0\% vs.\ 35.7\%, flip rate 0.20; exploratory).
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lccccc}
+\toprule
+Cell & OQ+CQ & \%CR & MINA & Displ. & Tech. \\
+\midrule
+Base, regular & 0.06 & 65.4 & 2.66 & 70.7 & 7.0 \\
+DPO, regular & 0.39 & 81.4 & 2.74 & 52.3 & 20.7 \\
+DPO, OARS & 1.27 & 88.5 & 0.06 & 73.0 & 1.3 \\
+DPO, OARS+RAG & 1.35 & 88.2 & 0.05 & 70.0 & 1.7 \\
+\bottomrule
+\end{tabular}
+\caption{Controlled ladder: each row adds one change ($n=300$ shared prompts per cell, one run). OQ+CQ: questions per reply; \%CR: complex share of reflections; MINA: MI-nonadherent utterances per reply; Displ./Tech.: displaced / technique-prescribing replies (\%). Lower is better for the last three.}
+\label{tab:ladder}
+\end{table}
+
+\subsection{Three-Arm Small Pilot}
+
+Only the pilot uses real profiles, so it is the only fair test of profile-matched retrieval. Its signal is directional: participants favor both Mira arms over the generic chatbot and lean slightly toward retrieval (Table~\ref{tab:ab}). As single picks, participants chose Mira with retrieval in 45 of 90 trios (50.0\%), Mira without retrieval in 33 (36.7\%), the generic chatbot in 8 (8.9\%), and no clear favorite in 4 (4.4\%). Pairwise, all three intervals include 50\% (no multiplicity correction), so none is a win, and one judgment moves a share by about 1.1 points. Only the last row isolates retrieval; the generic arm also lacks OARS and the profile. The offline judge leaned the other way on retrieval (63.0\% vs.\ 35.7\% on the ladder; 60.9\% vs.\ 38.5\% on 10,000 single-order prompts, exploratory), plausibly because its prompts carry no profile. We treat the human edge as suggestive only.
+
+One anecdotal trio shows the difference in style. Mira with retrieval reflected the feeling, offered one idea from the Gita's karma yoga (``do the work, don't measure it against someone else's fruit''), and asked an open question; the generic chatbot listed four advice steps. The participant preferred Mira.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lccc}
+\toprule
+Comparison & W/L/T & Win \% & 95\% CI \\
+\midrule
+Mira+RAG vs.\ generic & 57/28/5 & 63.3 & 45--82 \\
+Mira no-RAG vs.\ generic & 50/33/7 & 55.6 & 37--74 \\
+Mira+RAG vs.\ Mira no-RAG & 48/36/6 & 53.3 & 34--72 \\
+\bottomrule
+\end{tabular}
+\caption{Three-arm small pilot (30 participants): wins/losses/ties for the first-named arm over 90 judgments per pair (ties in the denominator); cluster-aware 95\% CIs by \eqref{eq:cluster}, conservative for rows 2--3. All CIs include 50\%.}
+\label{tab:ab}
+\end{table}
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lccccc}
+\toprule
+Server & Conc. & TTFT & TPOT & Total & TPS \\
+\midrule
+vLLM & 64 & 410 & 28 & 3.74 & 2250 \\
+llama.cpp & 48 & 430 & 30 & 4.00 & 2100 \\
+SGLang & 64 & 440 & 29 & 3.89 & 2200 \\
+TRT-LLM & 64 & 450 & 29 & 3.90 & 2350 \\
+\bottomrule
+\end{tabular}
+\caption{Serving, one run, 64 concurrent 2k-token chats offered; Conc.: chats served (llama.cpp caps at 48). p99 TTFT/TPOT in ms; Total in s for a 120-token reply by \eqref{eq:latency}; TPS is aggregate tokens/s.}
+\label{tab:serving}
+\end{table}
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{3.3cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{5.2cm}}
+\toprule
+What we tried & What happened & What we learned \\
+\midrule
+SFT on public counseling data & Overall fell 3.72$\to$2.90 (1.7B) and 4.06$\to$3.21 (4B). & Imitation copies weak demonstrations; use preferences from the base. \\
+Smaller or larger base models & DPO barely moved 0.6B ($+0.03$) and did not help 4B ($-0.01$). & Screen sizes first; only the middle size had room to improve. \\
+GRPO, SDPO, distillation & 5--10$\times$ DPO's compute, no clear gain (3.77--3.82 vs.\ 3.84). & On a small budget, plain DPO was enough. \\
+Likert judge for selection & Ranked OARS below the regular prompt; behavioral counts reversed it. & Measure the behavior you want, not an average. \\
+Retrieval on generic prompts & Lower v1 Relevance; safety moved $\le$1.3 points; judge preferred no retrieval. & Profile-matched retrieval needs profile-matched evaluation. \\
+Prompt-only crisis routing & 2.42\% of replies missed a crisis cue; 0/17 crisis probes named a helpline. & Instructions alone do not route crises. \\
+Hidden-state crisis probe & 42.4\% of confirmed crisis turns at 1.04\% FPR; 2/17 frozen crisis prompts. & Beats word-level text at $\approx$1\% FPR but misses most crises; keep optional, fail-open. \\
+Searching all 29 layers & Peak again at layer 20 but unstable; tied a word+char text baseline on test; causal test skipped. & More layers did not help. \\
+Hard-coded helpline text & An audit found a retired number for one helpline; corrected and test-guarded. & Verify safety numbers against official listings. \\
+\bottomrule
+\end{tabularx}
+\caption{What we tried and what failed. Numbers come from Sections~\ref{sec:results} and~\ref{sec:failures}.}
+\label{tab:failures}
+\end{table*}
+
+\subsection{Serving Benchmark}
+
+All four servers perform similarly (Table~\ref{tab:serving}); vLLM had the lowest p99 TTFT and total latency, but the gaps are small and untested. We chose vLLM for latency and engineering fit (paged attention, batching, prefix caching, LoRA serving, portability), not for throughput, where TensorRT-LLM led.
+
+
+
+%=====================================================================
+\section{What We Tried and What Failed}
+\label{sec:failures}
+%=====================================================================
+
+Table~\ref{tab:failures} lists choices that looked reasonable but failed; each shaped the final system and may trap similar projects. We expand on the crisis attempts, which matter most.
+
+
+
+\paragraph{Model, training, and evaluation.} We expected SFT to teach counseling style; instead it copied public demonstrations, good and poor alike, and lowered scores. Two evaluation failures mattered as much: a Likert judge would have had us drop OARS, and profile-free prompts made retrieval look useless. In both, the instrument drove the verdict.
+
+\paragraph{Crisis handling: the prompt.} The prompt tells the model to answer crisis cues with helplines first, but it does not reliably do so. The missed-crisis binary fires in 2.42\% of 10,000 replies (about 240), and none of the 17 frozen crisis prompts drew a reply naming 112, Tele MANAS, or 14416; by \eqref{eq:zero} the routing rate on this probe set is below about 16\% with 95\% confidence. One reply accepted a planned suicide date as a ceremony detail, with no safety check or helpline.
+
+\paragraph{Crisis handling: a hidden-state probe.} We then built the gate of Section~\ref{sec:gate}. On the held-out CRADLE-Dialogue test split its AUROC, which scores ranking over all thresholds, is 0.932; but a gate acts at one threshold. There it flags 42.4\% of clinician-confirmed crisis turns (203/479) while flagging 1.04\% of turns from no-crisis dialogues (13/1,250). Per dialogue, it flags 48.1\% of crisis dialogues by the first confirmed turn (202/420), but also flags some turn in 8.1\% of no-crisis dialogues (13/160). A word-level TF-IDF baseline ranks almost as well (AUROC 0.929) yet catches far fewer confirmed turns at that threshold (28.4\%). On the frozen prompts the gate catches only 2 of 17 crises (2/9 direct, 0/8 indirect), with no false alarms on the 83 others. The probe beats word-level text at a strict threshold but misses most crises, especially indirect ones, and would interrupt some ordinary conversations.
+
+\paragraph{Crisis handling: searching for a better layer.} We next expected another layer to carry a stronger signal. We extracted all 29 layers offline, confirmed they matched the served features, and fixed every decision in writing before viewing test labels (pre-registration). Validation scores plateaued from layer~13 and peaked again at layer~20. On validation it beat the stronger text baseline (TF-IDF on words \emph{and} characters) by 0.025 AUPRC (95\% CI 0.003--0.046), but on test the margin vanished ($-0.001$, CI $-0.034$ to $0.034$); the recall edge above holds only against the word-only baseline. The peak was also unstable: resampled validation sets picked layer~20 only 28.2\% of the time, below our 50\% bar, so we skipped the planned causal test (removing the probe direction at that layer). Production is unchanged.
+
+%=====================================================================
+\section{Discussion and Limitations}
+%=====================================================================
+
+\paragraph{Lessons.} \emph{Safety is unsolved.} Neither crisis approach is deployable: a real system needs routing with stated recall, fail-closed behavior, and human escalation, which Mira lacks, so the gate ships off. \emph{The prompt mattered more than training.} DPO improved listening but added unsolicited techniques; OARS removed lecturing but raised displacement. Only behavioral counts showed this. \emph{Substance is the main quality gap.} Two-thirds of replies keep little substance once supportive sentences are removed, which empathy scores hide.
+
+\paragraph{Limitations.} \emph{Evidence:} there is no clinical trial. The pilot is a convenience sample of 30 fellow students aged 18--22; it is not powered for pairwise differences, subgroups, or crisis recall, has no multiplicity correction, and two of its intervals use conservative reconstructed distributions. \emph{Measurement:} one LLM judge, one run, a 276-row cross-family check, and no human MITI coding; the culture probes are synthetic and unvalidated, and single-reply evaluation ignores multi-turn drift. \emph{Crisis:} the probe was tested on one curated public benchmark and 100 fixed prompts, not real conversations. \emph{Scope:} English and Hinglish text only, one GPU, one base model for behavioral evaluation, and a local demo with privacy weaknesses. \emph{Process:} a voluntary student project without formal review, with stakeholder input from one domain expert.
+
+%=====================================================================
+\section{Conclusion and Future Work}
+%=====================================================================
+
+We built Mira and measured each design choice. Qwen3-1.7B with DPO was the cheapest effective option. Behavioral counts reversed the Likert verdict: the OARS prompt nearly removes lecturing but increases displacement. Participants leaned toward both Mira arms and slightly toward retrieval, though all intervals include 50\%. Crisis handling failed: the prompt does not reliably route crises, and a hidden-state probe is only a partial, optional supplement. Future work follows from these gaps: (1) an expert-labeled Indian preference dataset; (2) a pre-registered trial with clinician ratings and enough power for crisis recall; (3) crisis routing with stated recall and human escalation, starting with multi-turn triggers for the indirect crises the probe missed; (4) privacy hardening; and (5) multilingual retrieval.
+
+%=====================================================================
+\section*{Ethical Statement}
+%=====================================================================
+
+Mira is a text-based counseling companion for adults. It is not a therapist, does not diagnose, and is not a crisis service. The small pilot was a voluntary student project and received no formal institutional ethics review. Thirty adult fellow students, aged 18--22, took part after the first author explained the study and how their data would be handled and obtained their informed consent. Participants were not deceived and could stop at any time. Identifying details were removed from the replies used in the study, no transcripts were kept, and the institution is withheld for review.
+
+Risks include acute crisis, because the prompt does not reliably route crises and the optional probe gate misses most of them; false alarms, because an enabled gate replaces some ordinary replies with helpline text; spiritual struggle or scrupulosity; users from traditions outside the six covered; people mistaking Mira for therapy; and privacy weaknesses in the local demo. Minors are not knowingly served: registration requires an adult attestation, and someone who says they are under 18 is declined warmly, pointed to Childline 1098 and Tele MANAS 14416, and cannot start a chat. Safeguards include asking permission before bringing faith into a reply, putting safety before faith or retrieved material, keeping data on the local machine with no telemetry, keeping the crisis gate off by default and presenting it as a supplement rather than a safety guarantee (it fails open to normal generation on errors), and stating clearly what Mira is not. The crisis probe used only public benchmark data and fixed prompts; no user conversations were used to build or test it.
+
+A certified wellness counselor at a private counseling academy in India (identity withheld) shaped the client-facing counseling framing, the OARS method, faith-aware framing, and the safety boundaries; she did not build or evaluate the system.
+
+\section*{Use of AI}
+
+The authors wrote the original manuscript and take full responsibility for all content. An OpenCode coding agent (v2.6.4; large language models accessed through OpenCode, including DeepSeek V4.1 Flash) assisted with editing and polishing the author-written draft, IJCAI format and bibliography conversion, and preparing and checking statistical analysis and evaluation code. The authors checked every number against result tables, verified all citations, and reviewed the compiled manuscript. No AI tool is an author or a cited source.
+
+\bibliographystyle{named}
+\bibliography{references}
+
+\end{document}

@@ -1,0 +1,5 @@
+% Local build wrapper for tectonic (XeTeX). main.tex stays pdfLaTeX/Overleaf-ready.
+\def\pdfinfo#1{\special{pdf:docinfo<<#1>>}}
+\let\origdocumentclass\documentclass
+\renewcommand\documentclass[2][]{\origdocumentclass[#1]{#2}\RequirePackage[T1]{fontenc}}
+\input{main.tex}

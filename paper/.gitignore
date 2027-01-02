@@ -1,7 +1,13 @@
-# Working sources, figures and build artefacts stay local.
-# Only the final presentation and report are tracked.
+# Only the final presentation, report, submission PDF and LaTeX sources are tracked.
 *
 !.gitignore
 !report.pdf
 !ppt.pptx
 !conference-submission.pdf
+!src/
+!src/*.tex
+!src/*.bib
+!src/*.sty
+!src/*.bst
+!src/architecture.pdf
+src/build-xetex.pdf
