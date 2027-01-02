@@ -36,9 +36,9 @@
 \draw[arr, dashed] ($(gate.north)+(-7mm,0)$) -- ++(0,8mm) -| node[pos=0.25, above, note]{flagged: fixed helpline reply + tap-to-call card} (browser.north);
 
 % ---------------- offline row ----------------
-\node[box] (data) at (\dx,29mm) {Public counseling corpora\\and preference pairs};
-\node[box] (post) at (2.5*\dx,29mm) {Post-training: SFT, \textbf{DPO},\\GRPO, SDPO, distillation};
-\node[store] (lora) at (4*\dx,29mm) {Frozen LoRA adapter\\(DPO)};
+\node[box] (data) at (\dx,36mm) {Public counseling corpora\\and preference pairs};
+\node[box] (post) at (2.5*\dx,36mm) {Post-training: SFT, \textbf{DPO},\\GRPO, SDPO, distillation};
+\node[store] (lora) at (4*\dx,36mm) {Frozen LoRA adapter\\(DPO)};
 \draw[arr] (data) -- (post);
 \draw[arr] (post) -- (lora);
 \draw[arr, thick] ($(lora.south)+(7mm,0)$) -- ($(vllm.north)+(7mm,0)$);
@@ -47,7 +47,7 @@
   \node[draw=black!35, fill=black!3, rounded corners=3pt, inner sep=4pt, fit=(data)(post)(lora)] (off) {};
   \node[lab] at (off.north west) {Offline, once};
   \coordinate (onlo) at ($(browser.south)+(0,-22mm)$);
-  \coordinate (onhi) at ($(gate.north)+(0,9mm)$);
+  \coordinate (onhi) at ($(gate.north)+(0,13mm)$);
   \node[draw=black!35, fill=black!3, rounded corners=3pt, inner sep=4pt,
         fit=(browser)(vllm)(index)(onlo)(onhi)] (on) {};
   \node[lab] at (on.north west) {Online, per turn};
