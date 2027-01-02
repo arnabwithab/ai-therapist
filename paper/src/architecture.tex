@@ -19,7 +19,7 @@
 % ---------------- online row (y = 0) ----------------
 \node[box] (browser) at (0,0) {Browser chat UI};
 \node[box] (svc) at (\dx,0) {Local service\\auth, profile, history};
-\node[opt] (gate) at (2*\dx,0) {Crisis probe gate\\[-1pt]{\footnotesize optional, default off}};
+\node[box] (gate) at (2*\dx,0) {Crisis detector\\[-1pt]{\footnotesize hidden-state probe}};
 \node[box] (prompt) at (3*\dx,0) {Prompt assembly\\[-1pt]{\footnotesize OARS + profile + faith\\[-2pt] + history + passages}};
 \node[store] (vllm) at (4*\dx,0) {vLLM on one GPU\\base model + LoRA};
 \node[box] (index) at (2.5*\dx,-17mm) {CPU embedder +\\[-1pt]{\footnotesize profile-gated, religion-tagged index}};
