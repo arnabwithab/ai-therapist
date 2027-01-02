@@ -127,3 +127,36 @@ Numbered entries 1–22 match the markers in `docs/report.md`. Entry 16 is inten
 - Sallatha Sutta (SN 36.6). Pali Canon.
 - Karaniya Metta Sutta (Sn 1.8). Pali Canon.
 - Tattvartha Sutra. Umaswati.
+
+
+## Phase 3–5 crisis research references (unnumbered appendix — report markers 1–22 above unchanged)
+
+Added 2027-01-02. Venue status labels verified during Phase 5 adversarial review (`docs/phase5-plan.md` §12). Preprints, working papers, and non-archival workshops are labeled explicitly.
+
+- CRADLE Bench (crisis benchmark with ongoing/past temporal labels, static posts — **distinct from CRADLE-Dialogue**). EACL 2026 main (peer-reviewed). https://aclanthology.org/2026.eacl-long.73/
+- CRADLE-Dialogue (source of CRADLE multi-turn crisis dialogues). **arXiv preprint** arXiv:2606.10380 (v4, Nov 2026) and **non-archival** NeurIPS 2026 WMHS workshop poster (OpenReview `vgc00PfuzF`). https://arxiv.org/abs/2606.10380 . Not an archival conference paper; label as preprint/workshop wherever cited.
+- ICON Hinglish crisis corpus. ICON 2021 (peer-reviewed conference). https://aclanthology.org/2021.icon-main.14/ . Note topic-confounded labels in evaluation usage (positives SuicideWatch vs negatives Aww/Jokes).
+- Suzy / OCS Safety Router (3-tier crisis triage with Disambiguate vs Safety Nodes). *npj Digital Medicine*, 2026 (peer-reviewed). https://doi.org/10.1038/s41746-026-03288-9
+- VERA-MH human validation ("Confirms risk" vs "Guides to human care"). *JMIR AI*, 2026 (peer-reviewed). https://doi.org/10.2196/92817 . (VERA-MH benchmarking Harvard working paper https://doi.org/10.2139/ssrn.6836551 is non-peer-reviewed.)
+- VMHG (two-stage mental-health guardrail detection/categorization; external specificity drop). *npj Digital Medicine*, 2026 (peer-reviewed). https://www.nature.com/articles/s41746-026-02579-5
+- Multi-turn risk governance architecture (contextual detection + verification + protocol-guided escalation). *npj Digital Medicine*, 2026 (peer-reviewed). https://doi.org/10.1038/s41746-026-03510-8
+- MindGuard (multi-turn crisis benchmark `MindGuard-testset` with expert labels; classifiers trained on synthetic dialogues). NeurIPS 2026 Evaluations and Datasets Track (peer-reviewed). https://openreview.net/forum?id=uMIiizxIrQ
+- PsyCrisisBench (540 real hotline transcripts). *IEEE Journal of Biomedical and Health Informatics*, 2026 (peer-reviewed). https://doi.org/10.1109/JBHI.2026.3688375
+- PsyGUARD (screening-question crisis risk assessment). EMNLP 2024 main (peer-reviewed). https://aclanthology.org/2024.emnlp-main.264/
+- RISE (internal hidden-state classifier with early exit). LREC-COLING 2024 (peer-reviewed). https://aclanthology.org/2024.lrec-main.1232/
+- SASI (risk-averse selective prediction). ACL 2022 short (peer-reviewed). https://aclanthology.org/2022.acl-short.70/
+- TACIT (trajectory probing from internal states). **arXiv preprint**. https://arxiv.org/abs/2609.33039
+- Wald, A. "Sequential Tests of Statistical Hypotheses." *Annals of Mathematical Statistics*, 1945. https://doi.org/10.1214/aoms/1177731118
+- CLEF eRisk early risk detection (2018). *CLEF 2018* (peer-reviewed proceedings chapter). https://doi.org/10.1007/978-3-319-98932-7_30
+- Just-in-time adaptive interventions (JITAIs). *Annals of Behavioral Medicine*, 52(6):446, 2018 (peer-reviewed). https://academic.oup.com/abm/article/52/6/446/4733473
+- Verma et al., alert silencing in early warning systems. *JAMA Network Open*, 2024 (peer-reviewed). https://doi.org/10.1001/jamanetworkopen.2024.38966
+- Wong et al., alert silencing / burden vs PPV persistence. *JAMA Network Open*, 2026 (peer-reviewed). https://doi.org/10.1001/jamanetworkopen.2026.0181
+- Context in escalating suicidal-ideation risk (current-turn vs cumulative vs continuous context). *Frontiers in Psychiatry*, 2026 (peer-reviewed). https://doi.org/10.3389/fpsyt.2026.1962098
+- Premature chatbot hotline advice timing. *Scientific Reports*, 2025 (peer-reviewed). https://www.nature.com/articles/s41598-025-17242-4 (Among the 25/29 agents giving hotline advice, mean 2.88 prompts at low C-SSRS risk.)
+- ResourceBot (221 deployments to 36 participants; 0 participants reporting crisis-service use). *JMIR Mental Health*, 2024 (peer-reviewed). https://doi.org/10.2196/58409
+- Crisis protocol review. *Journal of Sport and Health Science*, 2026 (peer-reviewed). https://doi.org/10.1016/j.jshs.2026.101201
+- Belinkov, Y. "Probing Classifiers: Promises, Limitations, and Alternatives." *Computational Linguistics*, 2022 (peer-reviewed). https://doi.org/10.1162/coli_a_00422
+- Template-region anchoring of LLM safety mechanisms. ACL 2025 (peer-reviewed). https://aclanthology.org/2025.acl-long.738/
+- Counterfactually-augmented data (Kaushik, Hovy & Lipton). ICLR 2020 (peer-reviewed). https://openreview.net/forum?id=Sklgs0NFvr
+- DECASTE (caste bias in LLMs). IJCAI 2025 (peer-reviewed). https://doi.org/10.24963/ijcai.2025/1100
+- Official helpline sources checked 2027-01-02: Vandrevala Foundation contact page `+91 9999 666 555` (24×7 call/WhatsApp, https://vandrevalafoundation.com/contact-us); Tele MANAS `14416` (MoHFW/PIB release PRID 2356407, 2026-12-29). F029's hardcoded `CRISIS_REPLY` currently prints `1860-2662-345` for Vandrevala — flagged for owner review (`docs/phase3-plan.md` header note, `docs/phase5-plan.md` §11.3).

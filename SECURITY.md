@@ -27,3 +27,10 @@ committed `.env` or other ignored file (see "Never commit" in
 - No secrets in code, issues, or PRs (`.env`, `HF_TOKEN`, API keys).
 - Dependencies are pinned in `uv.lock`; flag vulnerable pins via a
   private report, not a public PR, if exploitation is non-obvious.
+
+
+## Crisis router and helpline safety
+
+The F029 crisis-risk router (`backend/core/crisis.py`) is an experimental **default-off, fail-open** research gate (`CRISIS_ROUTER=off` by default; on probe/vLLM errors normal generation proceeds). It is not a medical-device safeguard or crisis service.
+
+Helpline numbers in any hard-coded safety reply must be verified against official provider/government pages before edits (verified 2027-01-02: emergency `112`; Tele MANAS `14416`; Vandrevala Foundation official listing `+91 9999 666 555`). A known discrepancy between F029's frozen `CRISIS_REPLY` (`1860-2662-345`) and the official Vandrevala number is documented in `docs/phase3-plan.md` and `README.md` pending owner-approved change.

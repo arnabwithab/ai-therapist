@@ -1,7 +1,16 @@
 # Phase 2 — Personalised Counselling Product (religion & culture aware)
 
-> Status: PLAN (no implementation yet). Builds on v1 serving stack; v1 eval work is
+> Status: **IMPLEMENTED** (core product F020–F026 completed; blind pilot F027/F028 completed — see
+> `docs/features.json`; status reconciled 2027-01-02). Builds on v1 serving stack; v1 eval work is
 > frozen and ignored per project decision (2026-11-20). Product mode, not research mode.
+>
+> Implementation status (verified 2027-01-02 against code and `docs/features.json`): login/SQLite accounts
+> and profile (F024, `backend/core/db.py`, scrypt password hashing at `data/therapist.db`), server-side
+> conversation memory (F025), religion-tagged KB + manifest and profile-gated retrieval (F021/F022),
+> person/faith-aware OARS prompt (F023), prompt budget fix (F020), and frontend auth/profile/chat shell
+> (F026) are implemented. The blind three-arm pilot (F027/F028) also completed (numbers in `docs/paper.md`).
+> Sections below remain the original design record: §0's "Memory today", `localStorage` history, and
+> `2526 chunks / 30 sources` describe the **pre-Phase-2 baseline at plan time**, not current runtime behavior.
 >
 > Scope statement from the user: local login DB, one-time onboarding (religion/culture
 > focused), KB expansion with more religion-specific material, religion-driven RAG,

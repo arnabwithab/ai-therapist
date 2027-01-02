@@ -5,7 +5,7 @@ Small, reviewable PRs. Read [AGENTS.md](AGENTS.md) first — it takes precedence
 ## Workflow
 
 1. Check [`docs/features.json`](docs/features.json) for the feature ID your work belongs to.
-2. **TDD first:** write the test, then the implementation. No function ships without a test. Tests mirror the module they test (`tests/test_rag/…`, `tests/test_backend/…`).
+2. **TDD first:** write the test, then the implementation. No function ships without a test. Tests mirror the module they test (`tests/test_rag/…`, `tests/test_backend/…`, `tests/test_crisis/…`).
 3. Keep API routes thin — logic lives in `core/` (`backend/core/`, `src/rag/`).
 4. Run before pushing:
    ```bash
@@ -28,6 +28,10 @@ Small, reviewable PRs. Read [AGENTS.md](AGENTS.md) first — it takes precedence
 ## Never commit
 
 `data/*/` contents, `chroma/`, `models/`, `.env`. (See `.gitignore`.)
+
+**Intentional tracked crisis-research root files (when present):** `phase4_lock.sha256`, `phase5_lock.sha256`, and `phase5_eval_receipts.json` are pre-registered lock-hash/receipt ledger files committed by the Phase 4/5 workflows — do not delete or gitignore them, and never commit anything under `data/crisis/`.
+
+**Crisis-probe rules:** before touching `src/crisis/` or crisis Makefile targets, read `docs/phase3-plan.md` (F029 frozen probe/router), `docs/phase4-plan.md` (F030 completed), and `docs/phase5-plan.md` (F031 offline scope, test-label lock rules, `--no-sync --frozen` environment discipline). Never edit `eval/crisis_probe/probe.{npz,json}` or `paper/`.
 
 ## Docs
 

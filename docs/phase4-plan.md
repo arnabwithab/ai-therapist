@@ -9,6 +9,10 @@
 > **Paper note:** the current IJCAI 2027 submission deliberately omits the crisis gate
 > (`docs/paper.md`). Phase 4 is post-submission research; it does not edit the manuscript
 > and does not overwrite the tracked F029 report/artifact.
+> **Follow-on (2027-01-02):** Phase 5 (`docs/phase5-plan.md`, F031) pre-registers offline trajectory trigger
+> policies, context reliance/mediation on train/val, cross-corpus Hinglish transfer on existing official
+> ICON splits, and selective prefill cascade studies building on Phase 4's layer-20 plateau. F029 artifacts,
+> `CRISIS_LAYERS`, `eval/`, and `paper/` remain untouched.
 
 ## 0. Goal, scope, non-goals
 

@@ -11,6 +11,16 @@
 > Paper status: the first IJCAI submission intentionally omits the gate and reports only
 > the prompt-only crisis-routing failure; the numbers here are available for a later
 > revision (`docs/paper.md`).
+>
+> Cross-references (2027-01-02): Phase 4 layer-wise follow-up completed in `docs/phase4-plan.md` (F030 —
+> single-layer selection saturated at layer 20, candidate 1 equals baseline; F029 unchanged). Phase 5
+> offline computational follow-up pre-registered in `docs/phase5-plan.md` (F031).
+>
+> **Helpline safety note (flagged 2027-01-02, F029 frozen code/text not changed):** F029's `CRISIS_REPLY`
+> in `backend/core/crisis.py` names Vandrevala `1860-2662-345`, whereas Vandrevala Foundation's official
+> pages checked 2027-01-02 list **`+91 9999 666 555`** (24×7 call/WhatsApp; matching `README.md`) and do not
+> list `1860-2662-345`. Tele MANAS `14416` is verified current official (PIB PRID 2356407). Updating the
+> production reply requires an explicit user-approved change outside frozen Phase 3–5 records.
 
 ## 0. Goal, scope, non-goals
 

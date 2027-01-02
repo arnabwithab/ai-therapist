@@ -1,6 +1,8 @@
 # Phase 1 Plan — research and finetuning
 
 > Combined record of the v1 research notes and the SLM finetuning decisions.
+>
+> **Status (2027-01-02):** Phase 1 is closed and frozen (v1 record, 2026-11-20 decision). Do not extend v1 eval harnesses (`eval/`) or retrain. Later phases: `docs/phase2-plan.md` (product), `docs/phase3-plan.md` (F029 crisis probe router), `docs/phase4-plan.md` (F030 layer-wise probing), `docs/phase5-plan.md` (F031 offline trajectory/context/transfer research); feature ledger: `docs/features.json`.
 
 ## Research Notes — Tanmoy Chakraborty / LCS2 (IIT Delhi)
 
