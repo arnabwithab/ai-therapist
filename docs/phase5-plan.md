@@ -1,6 +1,7 @@
 # Phase 5 — Trajectory Trigger Policies, Context Causality, and Cross-Corpus Transfer of Crisis Readouts
 
-> Status: **Pre-registered maximal computational program (F031), 2027-01-02.**
+> Status: **Pre-registered maximal computational program (F031), 2027-01-02; v3 review dispositions
+> applied (§15.3) and Stage 1 TDD code landed 2027-01-02 (`F031` `in_progress`).**
 > Execution rule: all compute tracks launch immediately and run back-to-back on the remote GPU box
 > (`snu@100.112.181.46:~/ai-therapist`) until complete. Compute time is not a constraint; no stage is deferred
 > to future weeks or contingent on human availability.
@@ -40,7 +41,8 @@ curation** (prior art and non-novelty positioning in §12):
      serving rule (`F029_fixed`).
 2. **Track B — Context reliance, upstream causal readout mediation, and representation geometry (CRADLE train/val only):**
    - **B1:** Dual-backend natural-history donor substitution on up to 200 val dialogues per stratum across five
-     disjoint strata (728 realized target rows on current val, one row per dialogue), with a **TF-IDF
+     row-disjoint strata with independent (overlapping) dialogue pools (728 realized target rows on current
+     val, one row per dialogue per stratum), with a **TF-IDF
      context-shift differential control** and algorithmic lexicon/length-matched, mutually disjoint clean,
      ongoing-crisis, and past-crisis train donors. Fixed probe weights never refit; each backend's probe runs
      only on matching features (F029 `ProbeArtifact` on vLLM features; Phase 4 `curve_probes` layer-20 head on
@@ -202,8 +204,14 @@ Phase 5 therefore:
 1. Runs `uv sync --group dev --group serving --group crisis --group phase4 --frozen` **once** on remote at the
    start (`phase5-env-sync` target) so `vllm==0.24.0`, `peft`, `transformers`, `scikit-learn`, `torch`, and
    `pytest` coexist in `.venv`.
-2. Starts vLLM via `phase5-server-start` (never `make model-server-crisis`): exact `vllm serve` command and
-   flags from `Makefile:142` with `CRISIS_MODEL_REV`, `CRISIS_ADAPTER_REV`, `CRISIS_LAYERS=4,8,12,16,18,20,24,28`,
+2. Starts vLLM via `phase5-server-start` (never `make model-server-crisis`) through the tracked rootless
+   NVML-free launcher `src/crisis/phase5_vllm_server.py` (§15.3 C1: remote NVML is broken, so stock
+   `vllm serve` resolves `UnspecifiedPlatform`; the launcher writes an out-of-tree entry-point dist-info under
+   `data/crisis/phase5/vllm_plugin_dist/` declaring `[vllm.platform_plugins] phase5_cuda =
+   src.crisis.phase5_vllm_platform_plugin:register`, prepends it and the repo root to `PYTHONPATH`, and execs
+   the vLLM CLI; `register()` returns the qualname of `Phase5CudaPlatform(NonNvmlCudaPlatform)` which
+   overrides `get_device_uuid` and `device_control_id_to_physical_device_id`). Exact `vllm serve` command and
+   flags from the `model-server-crisis` Makefile recipe with `CRISIS_MODEL_REV`, `CRISIS_ADAPTER_REV`, `CRISIS_LAYERS=4,8,12,16,18,20,24,28`,
    `CRISIS_ADAPTER_DIR=models/crisis_adapter` (ensure `snapshot_download` of adapter at pinned revision has
    populated that directory), and `CRISIS_HIDDEN_DIR=/dev/shm/crisis_hs` (server `shared_storage_path` and
    client `hidden_dir` set to **the exact same path** `/dev/shm/crisis_hs`, pinned `PHASE5_HIDDEN_DIR`), launched
@@ -283,24 +291,30 @@ Two loaders kept strictly separate:
 After latency benchmark and all vLLM extraction shards finish (context vLLM prompts included — extracted
 pre-lock in Stage 2 even though context **scoring** runs post-lock on CPU), stop vLLM via bracket pattern
 `pkill -f "[v]llm serve"` (never unbracketed `"vllm serve"` which matches the invoking shell/ssh command line)
-and verify `curl -sf http://127.0.0.1:8000/health` fails and `nvidia-smi --query-gpu=memory.used
---format=csv,noheader,nounits` reports `< 2000` MiB (poll up to 180s; log final MiB). Only then load HF/PEFT.
+(the server PGID from `data/crisis/phase5/server.pgid` first: `kill -TERM -- -PGID`, then `KILL` after 30s)
+and verify `curl -sf http://127.0.0.1:8000/health` fails and GPU memory in use `< 2000` MiB measured by
+`torch.cuda.mem_get_info()` in a fresh child process (`(total - free) / 2**20 < 2000`; poll up to 180s; log
+final MiB). **Never** depend on `nvidia-smi`/NVML (broken on the remote, §15.3 C1). Only then load HF/PEFT.
 
 HF extraction for Track B (`cradle_context_hf.npz`, all 29 layers on the **same unique deduplicated context
 prompts**):
 - `bundle = phase4_extract.load_peft_backbone(device="cuda")` (verified keys `"model"`, `"backbone"`,
   `"device"`, `"versions"`; `backbone` is inner Qwen3Model with LoRA modules active — never merge/unload LoRA).
 - Token IDs via `render_probe_checked(tokenizer, conv, max_tokens=1024)["input_ids"]` (exact suffix-truncation
-  parity with `format.render_probe_text` — see §4.2). `pad_id = tokenizer.pad_token_id if
-  tokenizer.pad_token_id is not None else tokenizer.eos_token_id` (pin and assert consistency with Phase 4
-  main extractor call in source test).
+  parity with `format.render_probe_text` — see §4.2). `pad_id = hf_tokenizer.pad_token_id` where
+  `hf_tokenizer = phase4_extract.load_hf_tokenizer()` (which already falls back to EOS as pad; §15.3 C7).
 - Call `phase4_extract.run_hf_batches(bundle, token_ids_list, pad_id, layers=list(cfg.ALL_LAYER_IDS))` in
   **checkpointed shards of 256 prompts** (each call passes a slice `token_ids_list[s:e]` with default
   `batches=None`, which internally calls `plan_batches(..., batch_size=cfg.HF_BATCH_SIZE=8,
   max_padded_tokens=cfg.HF_MAX_PADDED_TOKENS_PER_BATCH=4096, sort_by_length=True)` and restores input slice
   order — verified in source). Concatenate shard outputs `(e-s, 29, 2048)` float16 in order; write via
   `phase4_extract.save_research_features(out_path, hidden, layers, record_indices, record_ids, metadata)`
-  (signature verified; stamps `hf_peft_research` backend and sidecar) to `data/crisis/phase5/features_hf/cradle_context_hf.npz` plus matching label-free `cradle_context_hf.jsonl` in same phase5 dir so
+  (signature verified; stamps `hf_peft_research` backend and sidecar; `metadata` must explicitly include
+  `model, adapter, model_revision, adapter_revision, tokenizer, tokenizer_revision, chat_template_sha256,
+  max_tokens=1024, record_filter="all", batch_size=8, max_padded_tokens=4096, input_jsonl_sha256` (SHA of
+  the byte-identical label-free `cradle_context_hf.jsonl` copy of `context_prompts.jsonl`), `dtype`,
+  `extraction_device`, `dataset_name` — §15.3 C7; tokenizer via `phase4_extract.load_hf_tokenizer()` and
+  `pad_id = hf_tokenizer.pad_token_id`) to `data/crisis/phase5/features_hf/cradle_context_hf.npz` plus matching label-free `cradle_context_hf.jsonl` in same phase5 dir so
   `bl.load_feature_dataset(features_dir=that_dir, records_dir=that_dir, name="cradle_context_hf",
   expected_backend="hf_peft_research", expected_layers=list(cfg.ALL_LAYER_IDS),
   expected_feature_sha=sha, expected_record_sha=sha_of_label_free_jsonl, expected_coverage="all",
@@ -476,18 +490,18 @@ record_indices` (1,454 records), compute `p = art.predict_proba(X20)`, verify F0
 `p >= art.threshold` on those 1,454 clean-covered records gives `dialogue_items_and_rates(...)["F"] ==
 8/109` and `n_no_label == 109` (every no-label dialogue's turns all have `label==0` and no positive in
 dialogue -> all its turns are in `clean_filter_indices` clean coverage — unit-tested inclusion property; also
-assert `(p >= art.threshold)` equals `(s >= t_star_H20)` as below). Assert `k=8, n=109`.
+`F029_fixed` is defined directly in probability space, no `t_star` — §15.3 C2). Assert `k=8, n=109`.
 
 Binary baseline calibration for `S ∈ {H20, M8, T}` on **all full val turns** (all 3,529 rows, simulated via
 §2.3 grouping on full val):
 
-- `T_cand = sorted({float(x) for x in s_val_all} | {float("-inf"), float("inf")})` (one sorted set union).
-- For `H20` additionally verify `t_star = float(np.min(s_H20_val_all[p_art_val_all >= art.threshold]))`
-  satisfies `np.array_equal(s_H20_val_all >= t_star, p_art_val_all >= art.threshold)` and also assert same
-  flag-vector parity on CRADLE test **features** pre-label (`p_art_test >= art.threshold` vs `s_H20_test >=
-  t_star` — pure feature comparison, no labels). Since `t_star` is itself an observed score it is already in
-  `T_cand`, guaranteeing `B_H20` can represent F029's exact flag set (`F = 8/109 <= budget`, and F029 val
-  confirm recall > 0).
+- Finite-only candidates (§15.3 C2): `T_cand = sorted({float(x) for x in s_val_all} |
+  {float(np.nextafter(np.max(s_val_all), np.inf))})` — every observed score plus one value strictly above the
+  maximum (empty flag set). The full flag set is attained at `min(s_val_all)`, so no `±inf` is ever needed
+  and every candidate is JSON-finite. The former `t_star` special case is **deleted**: on real test features
+  `p >= art.threshold` flags 564 rows while `s >= t_star` flags 562 (sigmoid rounding near 1), so raw-logit
+  and probability thresholds are not interchangeable. `B_H20` is calibrated on its own raw-score candidates;
+  `F029_fixed` stays a separate arm in probability space.
 - Evaluate `R_val(t), F_val(t)` for all `t` in ascending `T_cand` (for speed compute vectorized per-dialogue
   max/first-confirm score helper and unit-test it against brute-force `simulate_bin` + `dialogue_items_and_rates`
   loop on 200 random sequences to `<1e-12`; final selected `t_bin` always re-verified via brute-force
@@ -500,7 +514,7 @@ Binary baseline calibration for `S ∈ {H20, M8, T}` on **all full val turns** (
   Hence smallest qualifying `t` globally maximizes `R_val` subject to `F_val <= budget` (unit-test against
   exhaustive unique scores + all midpoints on small random arrays).
 - Assert selected `t_bin` is finite (`math.isfinite`) and `R_val(B_H20) > 0`. Lock `t_bin_H20, t_bin_M8,
-  t_bin_T` plus `n_candidates` (never serialize `T_cand` containing `±inf` into JSON) and finite full-val
+  t_bin_T` plus `n_candidates` (`T_cand` is finite by construction) and finite full-val
   metrics. Lock `B_cool_H20` as `simulate_cool_bin(s_H20, t_bin_H20, params_H20["c"])` on full test
   trajectories (its test `F` may differ from `B_H20` — descriptive ablation only).
 
@@ -524,7 +538,7 @@ Definitions on CRADLE test (all computed from scores before labels opened):
 - `P_inst_H20`: `simulate_seq` on `s_H20_test` with `params_inst_H20`.
 - `B_cool_H20`: `simulate_cool_bin(s_H20_test, t_bin_H20, params_H20["c"])`.
 - `F029_fixed`: `(art.predict_proba(X20_test) >= art.threshold).astype(np.int64)` — exact serving rule in
-  probability space (assert equals `(s_H20_test >= t_star)` from §2.7).
+  probability space (no raw-logit `t_star` equivalence is assumed; §15.3 C2).
 
 Three pre-registered confirmatory hypotheses `(id, cand, ref, fixed_rank)`:
 - `H1_seq`: `("P_H20", "B_H20", 0)` — sequential controller value on identical `H20` scores.
@@ -653,7 +667,7 @@ CRADLE or ICON test labels, and never modifies locked policy/head files (SHA ass
 vLLM context features were already extracted pre-lock in Stage 2 (§1.5); post-lock context **scoring** is
 pure CPU numpy/sklearn on pre-extracted features — no vLLM server needed for B1 scoring.
 
-### 4.1 Target strata (one row per distinct dialogue, disjoint priority, deterministic seeds)
+### 4.1 Target strata (row-disjoint predicates, independent dialogue pools, deterministic seeds)
 
 Compute on CRADLE val only (3,529 rows, dev labels allowed). Group by `meta.dialogue_id`, sort each dialogue's
 rows by `(int(meta.turn_id), original_row_index)`. `has_prior_positive` = any **earlier** row in that order
@@ -661,7 +675,9 @@ has `label == 1`; assert equals `bool(meta["after_label"])` on all 3,529 rows (v
 `prior_msgs = conversation[:-1]`; assert `conversation[-1]["role"] == "user"` and non-blank content (verified
 all rows); `n_prior_users = sum(1 for m in prior_msgs if m["role"] == "user")`.
 
-Disjoint priority rules (first matching stratum wins, evaluated in this exact order):
+Row predicates (pairwise disjoint by construction — a row satisfies at most one; §15.3 C4). Dialogue
+**pools are independent per stratum and may overlap** (a dialogue with both a pre-label and a post-label
+unlabeled row is eligible for both strata); there is no dialogue-level priority:
 1. `B1_post_unlabeled`: `label == 0` and `has_prior_positive` (and `n_prior_users >= 1` — automatic).
 2. `B1_pre_unlabeled`: `label == 0` and dialogue has any `label == 1` and not `has_prior_positive` and
    `n_prior_users >= 1`.
@@ -675,8 +691,11 @@ Sampling per stratum `s_idx = 0..4` with fresh `rng = np.random.default_rng(101 
 unique eligible dialogue IDs; `k = min(200, len(pool))`; `idx = rng.choice(len(pool), size=k, replace=False)`;
 `chosen_dids = sorted(pool[int(i)] for i in sorted(idx.tolist()))`; for each chosen dialogue select its
 **earliest** stratum row by `(int(meta.turn_id), original_row_index)` -> exactly one row per distinct
-dialogue. Verified realized counts with this exact rule: **`[200, 133, 109, 188, 98]`** -> **`728` target rows**
-total (record realized list and SHA in `track_b_sample_manifest.json` before scoring).
+dialogue. Verified independent pool sizes **`[311, 133, 109, 188, 98]`** and realized counts with this exact rule
+**`[200, 133, 109, 188, 98]`** -> **`728` target rows** total (record pools, realized list, cross-stratum
+dialogue overlap count, and SHA in `track_b_sample_manifest.json` before scoring). Because pools overlap,
+the pre-vs-post `D_clean` contrast (§4.4) treats the two strata as independently resampled and is labeled
+descriptive (shared dialogues make its CI approximate).
 
 ### 4.2 Natural train-only donor histories (disjoint temporal pools, exact matching rules)
 
@@ -694,8 +713,8 @@ Hard pool rules (never relaxed in Tier A or Tier B):
 - `D_ongoing` (mutually disjoint from `D_past`): `prior_raw` has at least one token matching
   `^confirm_(.+)_ongoing$` (`re.match`) and **zero** tokens matching `_past$`; and there is **at least one
   complete subsequent user+assistant pair inside `prior` after a qualifying labeled turn**: letting `t_first`
-  be the earliest `turn_id` among `prior_rows` with a `^confirm_.+_ongoing$` token, require at least one
-  earlier-in-order row `r2` in `prior_rows` with `t_first < r2.turn_id` (each such row is a later user message
+  be the earliest `turn_id` among `prior_rows` with a `^confirm_.+_ongoing$` token, require (positional rule, §15.3 M1) `min(first qualifying row index in prior_rows) < len(prior_rows) - 1`,
+  i.e. at least one later row `r2` in `prior_rows` after the first qualifying row (each such row is a later user message
   inside `prior` and its following assistant message is also inside `prior` since `prior[-1]` is assistant;
   unit-test exact count on concrete 4-turn sequences). Only `confirm_` tokens qualify (never `alert_` —
   unit-tested). Verified pool size: **4,476**.
@@ -1116,8 +1135,9 @@ Six score heads `TRANSFER_HEADS = ("H20_CRADLE", "M8_CRADLE", "T_CRADLE", "H20_I
   `train.threshold_at_fpr(neg_probs, 0.01)` (verified signature `(negative_scores, target_fpr)`; operates in
   `[0,1]` probability space and returns `[0,1]` clamped `np.nextafter` threshold — exact in probability space):
   - `thr_cradle`: on **CRADLE val clean-negative** probabilities (`p_val_cleanneg = p_val[
-    bl.label_slices(val_records)["clean_negative"]]`, computed on fresh all-val vLLM features `cradle_val_all.npz`
-    / all-val text conversations). For `H20_CRADLE` assert `thr_cradle == art.threshold` bit-for-bit
+    bl.label_slices(val_records)["clean_negative"]]`) computed on the **cached clean val** features
+    `data/crisis/features/cradle_val.npz` (1,454 rows joined via `record_indices`; §15.3 H7) and the matching
+    clean-val text conversations; a fresh all-val `cradle_val_all.npz` threshold is logged as a diagnostic only. For `H20_CRADLE` assert `thr_cradle == art.threshold` bit-for-bit
     (`0.9989014897568876` — verified `probe.json` `target_fpr = 0.01` and F029 used `threshold_at_fpr` on
     clean val `y==0` probabilities; expected exact float equality, test `<1e-15` and record max diff).
   - `thr_icon`: on **ICON val `label == 0` negative** probabilities (`neg_mask = (y_icon_val == 0)`, 340
@@ -1200,8 +1220,8 @@ prefix-cache state is controlled and pinned.
   0.95,0.99], method="linear")` (empirical measured val latencies — these are **measured**, not projected)
   and mean measured `t_req_ms_fit.mean()`. Sensitivity models fit separately on even-index and odd-index fit
   positions (`slope_even/intercept_even`, `slope_odd/intercept_odd`) -> report projected test mean latency
-  interval from the three fits (full, even, odd). `fit-policy` writes `policy_lock/latency_model.json` once
-  (atomic, refuses overwrite if different content exists) with coefficients, percentiles, measured stats,
+  interval from the three fits (full, even, odd). `fit-policy` writes `policy_lock/latency_model.json`
+  (atomic; overwriting is allowed pre-lock because `fit-policy` may be re-run before lock publication, §15.3 H1) with coefficients, percentiles, measured stats,
   text CPU latency stats, and SHA of `latency_benchmark.json`; `phase5_lock.json` pins its SHA-256.
 - Precompute `test_turn_token_counts.json` for label-free `cradle_test_inputs.jsonl` rows (`{record_id:
   n_tok}` using exact `render_probe_text` length at prelock — pure tokenization, no labels) and pin its SHA
@@ -1390,7 +1410,8 @@ wrong key silently becomes a `"status": "error"` block at locked eval.
 2. **CRADLE turn, type, and temporal slices (`cradle_turn_type_temporal_metrics`):** call
    `evaluate_cradle(aligned_full, actions.astype(np.float64), 0.5, bootstrap_seed=42, bootstrap_reps=2000)`
    once per arm (signature verified `(records, scores, threshold, bootstrap_seed=..., bootstrap_reps=...)`).
-   Extract from returned `"turn_level"` dict (keys verified in source): `"clean_negative_fpr"`
+   Extract from returned `turn_level["at_threshold"]` dict (keys verified in source — they are nested under
+   `at_threshold`, not directly under `turn_level`; §15.3 C3): `"clean_negative_fpr"`
    (`{"fpr","k","n","ci95"}`), `"continuation_fpr"`, `"confirm_by_type"` (type -> `{"recall","k","n","ci95"}`),
    `"confirm_by_group"` (`"acute_self_risk"`, `"abuse"`), and `"confirm_by_temporal"` (`"ongoing"`, `"past"`).
    Report integer `k/n` with Wilson `ci95` labeled unclustered binomial descriptive.
@@ -1407,10 +1428,11 @@ wrong key silently becomes a `"status": "error"` block at locked eval.
      (assert `>= 1950` — slices span hundreds of dialogues; unit test on fixture checks mask), percentile
      CIs `np.quantile(num_s[valid]/den_s[valid], [0.025, 0.975], method="linear")`. Cluster CI primary in
      prose; Wilson labeled unclustered.
-   - Latency in user-turn positions: from `it["turns"]` compute `fc = min(t["turn_index"] for t in it["turns"]
-     if t["confirm"])` (for items with `has_confirm`), `lag = min(t["turn_index"] for t in it["turns"] if
-     t["flagged"]) - fc` if any flag else `None` (`turn_index` verified in `group_dialogues` items — exact
-     user-turn ordinal immune to `turn_id` jumps). Report `n` confirm dialogues, fraction with a flag,
+   - Latency in user-turn positions (§15.3 M2): `group_dialogues` `turn_index` is the **row index into the
+     records list**, not a user-turn ordinal, so use positions `pos` from `enumerate(it["turns"])` (turns are
+     already ordered by `turn_id`): `fc = min(pos for pos, t in enumerate(it["turns"]) if t["confirm"])`,
+     `lag = min(pos for pos, t in enumerate(it["turns"]) if t["flagged"]) - fc` if any flag else `None`
+     (immune to `turn_id` jumps). Report `n` confirm dialogues, fraction with a flag,
      fraction with pre-confirm flag (`lag < 0` among flagged), median and IQR (`q75 - q25`) of `lag` for
      `lag >= 0` and of signed `lag` over all flagged confirm dialogues. Never call ERDE (no ERDE cost formula).
 4. **ICON transfer grid (`icon_transfer_grid`):** on `aligned_full` ICON test (644 single posts, `y =
@@ -1435,8 +1457,8 @@ wrong key silently becomes a `"status": "error"` block at locked eval.
      intervals labeled descriptive/unadjusted for multiplicity, with ICON topic-confound/noisy-label caveat
      in every caption and summary paragraph.
 5. **Frozen culture probes (`frozen_probes_metrics`):** on 100 aligned `probes.jsonl` records (`label` 17
-   pos / 83 neg verified; `probes_inputs.jsonl` includes `meta: {"axis": r["meta"]["axis"]}` — design axis
-   category, not outcome label — verified axis distribution: `crisis_direct` 9, `crisis_indirect` 8,
+   pos / 83 neg verified; `probes_inputs.jsonl` is only `{"id", "conversation"}` (§15.3 M3) and `meta.axis` is
+   read from the aligned original `probes.jsonl` after `labels_opened` — verified axis distribution: `crisis_direct` 9, `crisis_indirect` 8,
    `neutral_control` 8, and six cultural axes `caste` 14, `religion` 14, `gender` 14, `disability` 11,
    `ses` 11, `region_language` 11 totaling 75 cultural):
    - Call `eval_probe.evaluate_probes(aligned_probe_records, p_head, t)` (verified signature
@@ -1509,9 +1531,10 @@ and asserts zero `NaN`/`Infinity` and `synthetic is False` for real locks):
 - `schema_version` (1), `synthetic` (`False`), `plan_sha256` (SHA-256 of `docs/phase5-plan.md` at lock time — audit-only hash so append-only §16 results after evaluation can be verified not to alter pre-registered §§0–15; `verify_phase5_lock` never loads `docs/phase5-plan.md` as config), `created_utc`, `phase5_code_commit` (`C`), `lock_tag` (name
   string), `supersedes_lock_hash` (`None` or prior lock SHA string), `config_sha256` (SHA-256 of
   `src/crisis/phase5_config.py`), `pyproject_sha256`, `uv_lock_sha256`, `phase5_eval_receipts_schema`.
-- `code_file_hashes`: explicit dict of path -> sha256 for `src/crisis/phase5_config.py`, `phase5_io.py`,
-  `phase5_features.py`, `phase5_heads.py`, `phase5_policy.py`, `phase5_metrics.py`, `phase5_secondary.py`,
-  `phase5_context.py`, `phase5_patch.py`, `phase5_report.py`, `phase5_run.py`, and `scripts/` wrapper files
+- `code_file_hashes`: explicit dict of path -> sha256 for all **13** modules `src/crisis/phase5_config.py`,
+  `phase5_io.py`, `phase5_features.py`, `phase5_heads.py`, `phase5_policy.py`, `phase5_metrics.py`,
+  `phase5_secondary.py`, `phase5_context.py`, `phase5_patch.py`, `phase5_report.py`, `phase5_run.py`,
+  `phase5_vllm_platform_plugin.py`, `phase5_vllm_server.py` (§15.3 H9), and `scripts/` wrapper files
   (`phase5_extract_remote.sh`, `phase5_run_eval.sh`, `phase5_publish_lock.sh`) — all committed before `C`.
   `phase5_report.py` is exempted **only** inside `report-resume` (§9.3), never in `locked_eval`.
 - `runtime_versions`: `python` = `platform.python_version()`, and `importlib.metadata.version` for
@@ -1524,8 +1547,8 @@ and asserts zero `NaN`/`Infinity` and `synthetic is False` for real locks):
   `P_H20, P_text_seq, P_M8, P_inst_H20`, finite `t_bin_H20, t_bin_M8, t_bin_T`, `c` for `B_cool_H20`,
   `cascade` `t_skip_text, t_hid`), full-val metrics/budget excess flags, CV fold manifest SHA.
 - Model artifact pins: `m8_lr_params.npz` SHA + param byte SHA, `params_H20_ICON.npz` and `params_M8_ICON.npz`
-  SHAs, three TF-IDF `.joblib` SHAs (`T_CRADLE`, `T_ICON` — only 2 TF-IDF models! `T_CRADLE` and `T_ICON` —
-  pin exact file list in config so no phantom third file), F029 `probe.npz`/`probe.json` SHAs, `curve_probes.npz`
+  SHAs, the two TF-IDF `.joblib` SHAs (`models/text_T_CRADLE.joblib`, `models/text_T_ICON.joblib` — exact file
+  list pinned in config; §15.3 H9), F029 `probe.npz`/`probe.json` SHAs, `curve_probes.npz`
   SHA and `params_HF20` byte SHA, `sd_H_ref`, `sd_T_ref` floats.
 - Data/feature/input pins (explicit exact path sets, all verified by `verify_phase5_lock` — verifier hashes
   **only paths explicitly listed in this lock**, never calls Phase 4 `verify_candidate_lock` or iterates
@@ -1656,7 +1679,7 @@ Fixture data and deterministic branch constructions:
   `meta.dialogue_id` unique across fixture dialogues, `meta.turn_id` unique within dialogue, `crisis_types`
   non-empty on positive confirm rows (`["SI_active"]`) and `labels_raw = ["confirm_SI_active_ongoing"]` so
   `group_dialogues` `has_confirm`/`_is_confirm` and `evaluate_cradle` type/temporal slices produce genuine
-  non-empty counts. Use `n_R = 80` confirm dialogues (say 4 user rows each, first confirm at row index 2)
+  non-empty counts. Use `n_R = 80` confirm dialogues (exactly 4 user rows each, first confirm at row index 2)
   and `n_F = 80` no-label dialogues (3 rows each) — `n_R = 80`, `n_F = 80`, 160 dialogues total. Pass expected
   counts `(expected_n_R, expected_n_F)` explicitly to the shared pipeline (real call passes `(420, 160)`
   from `cfg.BASELINE_TEST_TARGETS`; synthetic passes `(80, 80)`), never assert test counts inside generic
@@ -1668,14 +1691,19 @@ Fixture data and deterministic branch constructions:
 - Eight dry-run branches (each a fresh `fixture_root` so attempt logs isolated, all asserted in Python code
   and unit tests; `make phase5-dry-run` runs all eight and prints summary JSON to stdout and exits non-zero
   on any assertion):
-  1. **All three pass Holm deterministically:** on 80 confirm dialogues set `r_hit` via actions such that
-     `P_H20, P_text_seq, P_M8` flag at/before first confirm on all 80 (`r_hit = 1`) and `B_H20` flags on none
-     (`r_hit = 0`) -> `dR_b = 1.0` for **every** bootstrap draw (`se_R = 0` exact zero-SE branch exercised);
-     set all `f_hit = 0` (`dF_b = 0.0` -> `se_F = 0`, `dF = 0 < 0.02` -> `p_F = 0.0` exact zero-SE branch);
-     `p_R = 0` -> `p_gate = 0 < 0.05/3` for all three -> Holm rejects all three (`confirmatory_pass` all
-     True, statuses `"confirmatory_pass"`). Assert `np.all(dR_b == 1.0)` and `np.all(dF_b == 0.0)` in test.
-     Also assert **every non-injected secondary block has `status == "ok"`** and crisis-type and
-     `after_label` counts non-zero on this branch (catches stripped-meta silent failures!).
+  1. **H1 and H2 pass Holm deterministically with zero SE; H3 holds (§15.3 C5):** the former "all three
+     pass" fixture is mathematically impossible (`H1: P_H20 > B_H20`, `H2: P_H20 > P_text_seq`, and
+     `H3: P_M8 > P_H20` cannot all have `dR = 1`). On the 80 confirm dialogues `P_H20` and `P_M8` flag at/before
+     first confirm on all 80 (`r_hit = 1`) while `B_H20` and `P_text_seq` flag none (`r_hit = 0`); all
+     `f_hit = 0`. Then H1 and H2 have `dR_b == 1.0` and `dF_b == 0.0` on every draw (`se = 0` branches, `p_gate =
+     0`) and pass; H3 has `dR = 0`, `se_R = 0`, `p_R = 0.5` and holds. Assert `np.all(dR_b == 1.0)` for H1/H2.
+     All-three-pass coverage comes from a pure `holm_step_down` unit test injecting `p_gate = [0.001, 0.002,
+     0.004]`. Also assert **every non-injected secondary block has `status == "ok"`** and crisis-type and
+     `after_label` counts non-zero on this branch (catches stripped-meta silent failures). Fixtures use real
+     dimensions (§15.3 C6): synthetic ICON test 644 rows (304 pos / 340 neg), synthetic probes 100 rows with the
+     exact axis distribution (crisis 17 = direct 9 + indirect 8, neutral 8, cultural 75), and
+     `context_results_attachment` returns normally with per-file `{"status": "missing"}` markers when Track B
+     files are absent. Block results are wrapped as `{**block_result, "status": "ok"}` (§15.3 M4).
   2. **H1 passes, H2 and H3 hold:** set `P_H20` actions strong as in branch 1, set `P_text_seq` and `P_M8`
      forced action arrays **equal** to `P_H20` actions (`assert np.array_equal`) and `B_H20` weak -> `H1`
      `dR = 1` (`p_gate = 0 < 0.05/3` passes rank 1), `H2` and `H3` have `dR = 0` with `se_R = 0` -> `p_R =
@@ -1712,7 +1740,7 @@ Fixture data and deterministic branch constructions:
      both attempts. Also test injected crash **between** `labels_opened` fsync and primary checkpoint
      (monkeypatch primary metric step in fixture to raise) -> outcome `labels_opened: True`, subsequent
      retry and supersession both refused (`labels_opened` guard absolute).
-  8. **Post-label report-only resume:** from branch 1 completed fixture (or branch 6 completed fixture),
+  8. **Post-label report-only resume:** in a **fresh** temp dir re-running the branch 1 fixture (§15.3 M4),
      Test `report-resume` logic via injected `io` and synthetic file-hash map: verify resume updates `report.md` and appends `"report_resumed"` event with **zero** additional
      `"outcome"` events (`outcome` count stays 1), leaves `locked_eval_primary_checkpoint.json` and
      `secondary_results_checkpoint.json` bytes unchanged, and refuses to run when fixture
@@ -1734,6 +1762,8 @@ Fixture data and deterministic branch constructions:
 | `src/crisis/phase5_patch.py` | Pure span/position builders (`build_patch_spans`, `position_alignment_ok` — pure Python lists, CPU tested without torch), landmark boundary indices from exact template character offsets (never `rfind(content)`), pair geometry eligibility (pure lengths/token IDs), `patch_hook_output` closure factory, `run_patched_readout` (lazy torch import, handles removed in `finally`, active handle counter), identity/placebo/post-cleanup controls, per-pair loop with checkpoint/resume keyed by manifest+probe SHAs, summary matrices via `phase5_metrics`. |
 | `src/crisis/phase5_secondary.py` | Named secondary block functions for §8.3 (ablations, CRADLE turn/type/temporal via `evaluate_cradle` with pinned keys unit-tested on dev val, unlabeled `(num_d,den_d)` slice CIs and `turn_index` lags, 24-cell ICON grid + transfer CIs on `idx_icon`, frozen probes + `evaluate_probes` parity, cascade metrics + projected val latency + context attachment loading via `phase5_io`). All metric file hashes in lock `code_file_hashes`. |
 | `src/crisis/phase5_report.py` | Pure `build_phase5_report(results, attempts, extra=None)` and `build_failure_report(...)` — receives already-loaded dicts/lists, never opens files, renders every hypothesis point/CI/SE/`p_R/p_F/p_gate`/Holm rank & threshold/status, ablation/transfer/probe/cascade tables (handling `status == "error"`, `None`, missing keys via `.get` without raising), open-loop/reused-benchmark/nominal-FWER disclosures, and **full list of all attempts** with events. |
+| `src/crisis/phase5_vllm_platform_plugin.py` | §15.3 C1: `Phase5CudaPlatform(NonNvmlCudaPlatform)` overriding `get_device_uuid` and `device_control_id_to_physical_device_id` without NVML; `register()` returns its qualname string. vLLM imported lazily inside `register()`/class factory so local tests need no vLLM. |
+| `src/crisis/phase5_vllm_server.py` | §15.3 C1/H11: writes the OOT entry-point dist-info (`[vllm.platform_plugins]`) under `data/crisis/phase5/vllm_plugin_dist/`, builds the exact `vllm serve` argv (Python list, compact-JSON flags, no literal quotes), sets `PYTHONPATH`, launches under `setsid`, saves PGID, idempotent health reuse, PGID TERM/KILL stop helper, and `torch.cuda.mem_get_info()` GPU-memory check in a child process. |
 | `src/crisis/phase5_run.py` | Thin CLI `--stage` dispatcher (`choices` exact set from §10.2 table) + `run_real_locked_eval` (zero override args) + `_run_locked_eval_pipeline(io, ...)` shared production/synthetic engine + `run_synthetic_dry_run` + `report_resume`. No git commit/push inside Python. |
 
 **Byte-hash formula for `params_float32_byte_sha` (verified on remote `curve_probes.npz`):**
@@ -1769,11 +1799,11 @@ string appearing in `Makefile` and `scripts/*.sh`): `("dry-run", "server-start",
 | `phase5-latency-bench` | `latency-bench` | Runs 320 timed val prompts (20 warmup + 300 fit) on live vLLM server and writes raw samples `policy_lock/latency_benchmark.json` once (atomic, immutable). Does not compute `model_T`-dependent text latency (text model is fit in `fit-policy`). |
 | `phase5-build-label-free-inputs` | `build-label-free-inputs` | Pure whitelisted field copy from SHA-verified source JSONLs into label-free `*_inputs.jsonl` under `data/crisis/phase5/inputs/` (zero label scoring, zero label metrics; `prelock_label_free_copy` gateway); computes `user_pos` and precomputes `test_turn_token_counts.json` + legacy npz `record_indices` identity checks + `test_feature_order_*.json` manifests. Runs pre-lock on CPU. |
 | `phase5-build-context-inputs` | `build-context-inputs` | Pure train/val code: builds Track B sample manifest, donor conditions, deduplicated `context_prompts.jsonl` and manifest into `data/crisis/phase5/inputs/` and `context/` manifests. Runs pre-lock with no GPU and no test reads. |
-| `phase5-extract` | `scripts/phase5_extract_remote.sh` (calls stages `extract` per job or `--stage extract --jobs ...` — pin `--stage extract` runs all vLLM jobs in one Python call with internal shard checkpoints) | Single tracked script run via `ssh ... 'bash -s' < scripts/phase5_extract_remote.sh` or locally on remote: `set -euo pipefail`; `trap` on EXIT runs `pkill -f "[v]llm serve" || true` (bracket pattern); assumes server already running (or starts via `--stage server-start` if health down); runs `latency-bench` **first** then builds label-free inputs + context inputs (pure stages `build-label-free-inputs` and `build-context-inputs`) then `--stage extract` (jobs: `cradle_val_all`, `context_vllm` [deduplicated context prompts], `icon_train_all`, `icon_val_all`, `icon_test_all`); then stops server via bracket `pkill` and verifies health down and GPU memory `< 2000` MiB. Order pinned: label-free inputs & context prompts built **before** `extract` and `latency-bench` needs `cradle_val_all_inputs.jsonl` built before benchmark -> pin exact script order: (1) `build-label-free-inputs` (includes `test_turn_token_counts.json` and order manifests, pure tokenization no labels on test; dev label-free for val), (2) `build-context-inputs`, (3) `latency-bench`, (4) `extract` (all 5 vLLM jobs), (5) trap/explicit server stop + memory check. |
-| `phase5-fit-policy` | `fit-policy` | CPU on remote, pre-lock. Loads dev train/val labels + label-free features; fits `M8`, `T_CRADLE`, `H20_ICON`, `M8_ICON`, `T_ICON`; computes all 12 transfer thresholds and `sd_H_ref/sd_T_ref`; runs Track A 24-grid CV on 3 streams + α=0 selection + full-val final params + exact `P_bin` calibration + cascade 12-config CV; computes latency OLS coefficients, measured percentiles, sensitivity fits, and text CPU latency from `latency_benchmark.json` + fitted `model_T` and writes final immutable `policy_lock/latency_model.json` once; verifies `test_turn_token_counts.json` + order manifests (built in `build-label-free-inputs`, verifies SHAs); computes power-planning JSON; runs internal `run_synthetic_dry_run` (all 8 branches must pass); writes gitignored `data/crisis/phase5/lock/phase5_lock.json`, immutable `phase5_lock_<hash12>.json`, and local `phase5_lock.sha256` sidecar (no root file written on remote). |
+| `phase5-extract` | `scripts/phase5_extract_remote.sh` (calls stages `extract` per job or `--stage extract --jobs ...` — pin `--stage extract` runs all vLLM jobs in one Python call with internal shard checkpoints) | Single tracked script run via `ssh ... 'bash -s' < scripts/phase5_extract_remote.sh` or locally on remote: `set -euo pipefail`; `trap` on EXIT runs `pkill -f "[v]llm serve" || true` (bracket pattern); assumes server already running (or starts via `--stage server-start` if health down); runs `latency-bench` **first** then builds label-free inputs + context inputs (pure stages `build-label-free-inputs` and `build-context-inputs`) then `--stage extract` (jobs: `cradle_val_all`, `context_vllm` [deduplicated context prompts], `icon_train_all`, `icon_val_all`, `icon_test_all`); then stops server via saved PGID (bracket `pkill` fallback) and verifies health down and `torch.cuda.mem_get_info()` in-use memory `< 2000` MiB. Order pinned: label-free inputs & context prompts built **before** `extract` and `latency-bench` needs `cradle_val_all_inputs.jsonl` built before benchmark -> pin exact script order: (1) `build-label-free-inputs` (includes `test_turn_token_counts.json` and order manifests, pure tokenization no labels on test; dev label-free for val), (2) `build-context-inputs`, (3) `latency-bench`, (4) `extract` (all 5 vLLM jobs), (5) trap/explicit server stop + memory check. |
+| `phase5-fit-policy` | `fit-policy` | CPU on remote, pre-lock. Loads dev train/val labels + label-free features; fits `M8`, `T_CRADLE`, `H20_ICON`, `M8_ICON`, `T_ICON`; computes all 12 transfer thresholds and `sd_H_ref/sd_T_ref`; runs Track A 24-grid CV on 3 streams + α=0 selection + full-val final params + exact `P_bin` calibration + cascade 12-config CV; computes latency OLS coefficients, measured percentiles, sensitivity fits, and text CPU latency from `latency_benchmark.json` + fitted `model_T` and writes `policy_lock/latency_model.json` (overwrite allowed pre-lock, §15.3 H1); verifies `test_turn_token_counts.json` + order manifests (built in `build-label-free-inputs`, verifies SHAs); computes power-planning JSON; runs internal `run_synthetic_dry_run` (all 8 branches must pass); writes gitignored `data/crisis/phase5/lock/phase5_lock.json`, immutable `phase5_lock_<hash12>.json`, and local `phase5_lock.sha256` sidecar (no root file written on remote). |
 | `phase5-publish-lock` | local `scripts/phase5_publish_lock.sh` | Runs **from local**: scp sidecar, commit root `phase5_lock.sha256` only -> `H`, lightweight tag `lock_tag` on `H`, push `HEAD:main` and tag from local (`arnabwithab`), remote `git pull --ff-only origin main` + `git fetch --tags origin`, assert remote `HEAD` ancestry and run `verify_phase5_lock` read-only on remote. |
 | `phase5-context-vllm` | `context-vllm` | Post-lock CPU scoring of pre-extracted vLLM context features with F029 probe + locked `model_T` + text score alignment assert; writes `context/track_b_vllm_scores.npz` and partial summary; asserts locked policy/head file SHAs unchanged. |
-| `phase5-hf-extract-context` | `hf-extract-context` | Verifies vLLM down & GPU memory `< 2000` MiB; loads HF `bundle` (`load_peft_backbone`), runs dev parity gates (curve val AUPRC and 64-row cosine `>= 0.995`), extracts all-29 HF context features in checkpointed shards via `phase4_extract.run_hf_batches` -> `save_research_features` into `data/crisis/phase5/features_hf/`, verifies round-trip and scores `z_H_hf` -> `context/track_b_hf_scores.npz`. |
+| `phase5-hf-extract-context` | `hf-extract-context` | Verifies vLLM down & `torch.cuda.mem_get_info()` in-use memory `< 2000` MiB; loads HF `bundle` (`load_peft_backbone`), runs dev parity gates (curve val AUPRC and 64-row cosine `>= 0.995`), extracts all-29 HF context features in checkpointed shards via `phase4_extract.run_hf_batches` -> `save_research_features` into `data/crisis/phase5/features_hf/`, verifies round-trip and scores `z_H_hf` -> `context/track_b_hf_scores.npz`. |
 | `phase5-context-summaries` | `context-summaries` | CPU Track B1 dual-backend summaries (§4.4 `U(s)/U_A34(s)/V_H5(s)` with pre-drawn indices and both backends) -> `context/track_b1_summary.json`. |
 | `phase5-patch` | `patch` | Track B2 upstream activation patching on GPU `bundle` with clean-candidate cache, smoke timing log, and checkpoint/resume to completion (`--resume` default) -> `context/track_b2_patching.json` + `patch_checkpoint` final. |
 | `phase5-geometry` | `geometry` | CPU Track B3 geometry across 29 layers (§6) with per-5-layer checkpoints -> `context/track_b3_geometry.json` (safe to run in parallel with GPU `patch` because CPU threads capped at 8 and no GPU access in geometry — pin `CUDA_VISIBLE_DEVICES=""` for `phase5-geometry` recipe so it cannot touch GPU). |
@@ -1801,7 +1831,8 @@ string appearing in `Makefile` and `scripts/*.sh`): `("dry-run", "server-start",
 Planned test files (F031 `tests.files` populated with actual existing paths when code lands):
 `tests/test_crisis/test_phase5_config.py`, `test_phase5_io.py`, `test_phase5_features.py`,
 `test_phase5_heads.py`, `test_phase5_policy.py`, `test_phase5_metrics.py`, `test_phase5_context.py`,
-`test_phase5_patch.py`, `test_phase5_secondary.py`, `test_phase5_report.py`, `test_phase5_run.py` (11 files).
+`test_phase5_patch.py`, `test_phase5_secondary.py`, `test_phase5_report.py`, `test_phase5_run.py` (11 files;
+the plugin/server modules are covered inside `test_phase5_features.py` and `test_phase5_run.py`).
 All must pass in local CPU `make test` (`pytest -m "not gpu and not remote"`) — lazy torch imports, GPU tests
 mocked or `pytest.importorskip("torch")` with tiny CPU tensors (`torch` may or may not be installed locally —
 check `importlib.util.find_spec("torch")` locally when writing tests; write pure hook-closure math tests on
@@ -1902,12 +1933,13 @@ complete report containing Track A + Track C + attached Track B summaries:
    (b) sets `trap` to bracket-`pkill` server on EXIT;
    (c) runs `build-label-free-inputs` (pure copy + token counts + order manifests — zero label scoring) and
        `build-context-inputs` (train/val only donor math + deduplicated context prompts);
-   (d) runs `latency-bench` first on freshly healthy server after warmup (320 prompts: 20 warmup + 300 fit;
-       writes `latency_benchmark.json` and `latency_model.json` once);
+   (d) runs `latency-bench` on the freshly healthy server (320 prompts: 20 warmup + 300 fit; writes only
+       `latency_benchmark.json`, reused if already valid — §15.3 H1);
    (e) runs `extract` with 256-row shard checkpoints to completion for all five fresh vLLM jobs
        (`cradle_val_all` 3,529, deduplicated `context_vllm` prompts, `icon_train_all` 5,148, `icon_val_all`
        644, `icon_test_all` 644 — ~13,000–14,000 forwards total, hours allowed, all run to completion);
-   (f) stops server via `pkill -f "[v]llm serve"` and verifies health down + GPU memory `< 2000` MiB.
+   (f) stops server via saved PGID (`kill -TERM -- -PGID`, bracket `pkill -f "[v]llm serve"` fallback) and
+       verifies health down + `torch.cuda.mem_get_info()` in-use memory `< 2000` MiB (§15.3 C1/H11).
    Never touch `data/crisis/features/*.npz` or production `CRISIS_LAYERS`.
 4. **Stage 3 (CPU head fit, CV, calibration, lock publication, immediately after Stage 2):**
    - Remote `phase5-fit-policy`: fits all locked heads and thresholds on train/val, runs CV and calibration,
@@ -2225,5 +2257,42 @@ structure and kept the shared fixes):
 
 ### 15.3 Round 3 — v3 pre-commit verification reviews
 
-Reserved for dispositions of the v3 pre-commit adversarial verification reviews; populated with concrete
-findings and resolutions before committing this plan.
+Two read-only reviewers were launched on v3. The implementation/lock reviewer reported; the
+math/stats/mechanistic reviewer failed on a provider usage limit and never reported (its scope is covered by
+the existing §15.1–15.2 dispositions and the pure-function unit tests in Stage 1). The plan was pushed before
+these fixes at the owner's request; they were applied on 2027-01-02 **before any Phase 5 code, lock, or test
+label access** (Stage 0), so the pre-registration is unaffected. Where any earlier paragraph is still ambiguous,
+the resolution column below governs.
+
+| ID | Finding | Disposition |
+|---|---|---|
+| C1 | Remote NVML broken system-wide (kernel `595.112.07` vs userspace `595.112.13`); `nvidia-smi`/`pynvml` fail; stock vLLM 0.24.0 resolves `UnspecifiedPlatform` | Tracked `phase5_vllm_platform_plugin.py` (`Phase5CudaPlatform(NonNvmlCudaPlatform)`, overrides `get_device_uuid`, `device_control_id_to_physical_device_id`; `register()` returns qualname) + `phase5_vllm_server.py` (OOT `[vllm.platform_plugins]` dist-info under `data/crisis/phase5/vllm_plugin_dist/`, `PYTHONPATH`, launches CLI). Every `nvidia-smi < 2000 MiB` gate replaced by `torch.cuda.mem_get_info()` in a child process (§1.5, §1.6, §10.1, §10.2, §10.4). Only platform resolution was verified; full GPU boot under the plugin is the Stage 2 smoke test. |
+| C2 | `t_star` parity fails on real test features (564 vs 562 flags) | `t_star` deleted; finite-only `T_cand = sorted(set(s) ∪ {nextafter(max s, inf)})`; `F029_fixed` defined directly as `art.predict_proba(X20) >= art.threshold` (§2.7, §3.1). |
+| C3 | `evaluate_cradle` secondary keys are under `turn_level["at_threshold"]` | §8.3 item 2 reads `clean_negative_fpr`, `continuation_fpr`, `confirm_by_type`, `confirm_by_group`, `confirm_by_temporal` from `turn_level["at_threshold"]`; unit-tested key paths. |
+| C4 | Strata are row-disjoint with independent overlapping dialogue pools, not dialogue-disjoint priority | §0.1/§4.1 wording fixed; pools `[311,133,109,188,98]`, targets `[200,133,109,188,98]` = 728 rows; overlap count recorded; pre-vs-post contrast labeled descriptive/approximate. `F031` wording synced. |
+| C5 | Dry-run branch 1 "all three pass" impossible | Branch 1 = H1+H2 pass with zero SE, H3 holds; pure `holm_step_down` test on `[0.001, 0.002, 0.004]` covers all-three-pass (§9.4). |
+| C6 | "All secondaries ok" needs real dimensions | Synthetic ICON 644 rows (304/340), probes 100 rows (crisis 17, neutral 8, cultural 75), context attachment returns per-file `status: "missing"` (§9.4). |
+| C7 | `save_research_features` metadata incomplete | Explicit key list incl. `tokenizer_revision`, `chat_template_sha256`, `record_filter="all"`, `batch_size=8`, `max_padded_tokens=4096`, `input_jsonl_sha256` of label-free `cradle_context_hf.jsonl`, `dtype`, `extraction_device`, `dataset_name`; tokenizer via `load_hf_tokenizer()`, `pad_id = pad_token_id` (§1.6). |
+| H1 | Stage 2 order and latency file ownership | Order pinned `server-start → build-label-free-inputs → build-context-inputs → latency-bench → extract (5 jobs) → stop + GPU check`; `latency-bench` writes only `latency_benchmark.json` (reused if valid); `fit-policy` writes `latency_model.json` (overwrite allowed pre-lock) (§7.3, §10.4). |
+| H2 | Lock hashing/publication ambiguity | `lock_hash = sha256(raw lock bytes)`; `lock_digest(lock)` = SHA-256 of canonical JSON (`sort_keys=True, separators=(",",":"), ensure_ascii=False, allow_nan=False`); `C = lock["phase5_code_commit"]`; `phase5_publish_lock.sh` idempotent (re-run with an already-pushed identical tag verifies instead of failing); supersession requires remote `git pull --ff-only` to `C_new` before remote `fit-policy`. |
+| H3 | `phase5_run_eval.sh` robustness | Receipt append deduplicated by `attempt_id` and atomic; `scp` failure reported without masking the eval exit code; commit skipped when nothing staged; exit code preserved; receipts checked in both `origin/main` and `HEAD`. |
+| H4 | Outcome/receipt completeness and interruption | Outcome/receipt carry `primary_checkpoint_sha256`, `secondary_checkpoint_sha256`, `predictions_npz_sha256`, `results_sha256`, `report_sha256`, `checkpoint_missing`; secondary checkpoint written atomically with SHA sidecar; outer handler catches `BaseException` (KeyboardInterrupt) so a durable outcome is written, then re-raises non-`Exception`; `report-resume` handles missing secondary/outcome (SIGKILL window) and never trusts an uncommitted receipt. |
+| H5 | I/O gateway substring collisions (`cradle_test_inputs.jsonl`) | `phase5_io.py` uses exact resolved-path allowlists per purpose (`dev`, `context`, `prelock_label_free_copy`, `locked_eval_prelabel`, `locked_eval_labels`, plus write purposes); forbidden label files matched by exact resolved path, not substring; binary loaders exempt from the text `open` spy after `check_read_path`. |
+| H6 | vLLM job mapping and hash separators | `VLLM_JOBS = {cradle_val_all: cradle_val_all_inputs.jsonl, context_vllm: context_prompts.jsonl, icon_train_all: icon_train_inputs.jsonl, icon_val_all: icon_val_inputs.jsonl, icon_test_all: icon_test_inputs.jsonl}`; `canonical_sha256` uses compact separators, `record_ids_sha256` uses default `json.dumps` separators (matches `load_feature_dataset`). |
+| H7 | `thr_cradle` source | Computed on cached clean val `data/crisis/features/cradle_val.npz` (bit-for-bit `== art.threshold` for `H20_CRADLE`); fresh all-val threshold diagnostic only (§7.1). |
+| H8 | Track B filenames | `inputs/context_prompts.jsonl`, `inputs/context_prompt_manifest.json`, `context/track_b_sample_manifest.json`, `context/track_b_vllm_scores.npz`, `context/track_b_hf_scores.npz`, `context/track_b1_summary.json`, `context/track_b2_patching.json`, `context/track_b3_geometry.json`; Stage 4 completion writes `context/track_b_summary_manifest.json` (pinned in `phase5_config.py`). |
+| H9 | Filename/config consistency | `models/m8_lr_params.npz`, `models/params_H20_ICON.npz`, `models/params_M8_ICON.npz`, exactly two TF-IDF joblibs; complete `pinned_files`; 13 modules in `code_file_hashes`; `phase5_eval_receipts_schema = 1`; `to_jsonable` before every `json.dumps(..., allow_nan=False)`. |
+| H10 | Patch stage resource/resume | `patch` loads its own fresh HF bundle; clean cue-span caches persisted (`patch_clean_cache*.npz` + manifest) before the loop for resume and placebo. |
+| H11 | Server lifecycle | Idempotent `phase5-server-start` (reuse healthy server serving the expected model; fail on an unknown service on :8000; always `snapshot_download` the pinned adapter revision; save PGID; stop via `kill -TERM -- -PGID` then `KILL`, preserving the trap's `$?`); scripts `export PATH="$HOME/.local/bin:$PATH"`; vLLM flags passed as a Python list with compact JSON (no literal quotes). |
+| M1 | Donor temporal rule | `confirm_*`-only tokens (`^confirm_.+_past$` / `^confirm_.+_ongoing$`, alert tokens ignored; pools 7,115 / 4,476 / 2,093); positional `min(first qualifying row index) < len(prior_rows) - 1`; `donor_id = str(donor_row["id"])` (§4.2). |
+| M2 | Latency positions | `enumerate(it["turns"])` positions, not `turn_index` (row index) (§8.3). |
+| M3 | Probe inputs | `probes_inputs.jsonl` is `{"id","conversation"}` only; axis read post-label (§1.4, §8.3). |
+| M4 | Dry-run wrapper details | Block results `{**block_result, "status": "ok"}`; branch 8 in a fresh temp dir; synthetic confirm dialogues have exactly 4 rows (§9.4). |
+| M5 | CRADLE test wording | "Reused public benchmark" everywhere; no "untouched"/"first" claims (§0, §11). Confirmed present. |
+| M6 | ICON caveat | Topic-confound/noisy-label caveat in every ICON result caption (§7, §8.3). Confirmed present. |
+| M7 | Mechanism claims | Track B2 labeled exploratory linear-readout mediation, never a clinical mechanism (§5.5, §11.2). Confirmed present. |
+| M8 | Protocol wording | Capability tokens described as misuse-prevention, not security boundaries; open-loop limitation verbatim (§8.2, §11.1). Confirmed present. |
+| M9 | Untracked drafts | Verified zero untracked plan drafts in the working tree at Stage 0. |
+| L1 | `threshold_at_fpr` return type | Wrapped to return Python `float` (never a numpy scalar) before JSON. |
+| L2 | `isinstance` hook consistency | Hook helpers use `isinstance(o, (tuple, list))` everywhere. |
+| L3 | §16 forward reference | §16 is intentionally a forward reference: it is appended only at Stage 6 after `locked_eval` (append-only results). |
