@@ -30,7 +30,7 @@ if the two disagree, the code wins; update both.
 `{crisis_resources}` is substituted at import from `CRISIS_RESOURCES` (India-only scope):
 
 > emergency services at 112, Tele MANAS at 14416 (24/7, free), or the Vandrevala
-> Foundation helpline at 1860-2662-345 (24/7, free)
+> Foundation helpline at +91 9999 666 555 (24/7, call or WhatsApp)
 
 Backups: KIRAN 1800-599-0019 (24/7), AASRA 9820466726 (24/7), iCall 9152987821 (Mon–Sat 8am–10pm).
 

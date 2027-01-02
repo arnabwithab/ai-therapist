@@ -48,9 +48,9 @@ make frontend
 
 - **F029 — crisis probe router (`completed`):** deterministic hidden-state probe router with `off` (default) / `shadow` / `enforce` modes (`docs/phase3-plan.md`). Research/offline gate only; not part of the first IJCAI manuscript and not a clinical safety guarantee (fails open on probe/vLLM errors).
 - **F030 — Phase 4 layer-wise probing (`completed`):** single-layer selection saturated at layer 20; no replacement of F029 baseline (`docs/phase4-plan.md`).
-- **F031 — Phase 5 offline computational study (`planned`):** pre-registered sequential trigger policies, train/val context causality/mediation, cross-corpus Hinglish transfer on existing public splits, and selective prefill latency (`docs/phase5-plan.md`). Uses public benchmarks and frozen model weights only; feature status tracked in `docs/features.json`.
+- **F031 — Phase 5 offline computational study (`in_progress`):** pre-registered sequential trigger policies, train/val context causality/mediation, cross-corpus Hinglish transfer on existing public splits, and selective prefill latency (`docs/phase5-plan.md`). Uses public benchmarks and frozen model weights only; feature status tracked in `docs/features.json`.
 
-> **Helpline verification note (2027-01-02):** the F029 router's hardcoded reply (`backend/core/crisis.py`) currently prints Vandrevala `1860-2662-345`, while Vandrevala Foundation's official site lists **+91 9999 666 555** (matching the disclaimer above). Keep the default `CRISIS_ROUTER=off` until that reply is reviewed.
+> **Helpline note (2027-01-02):** the F029 crisis reply (`backend/core/crisis.py`) and the counsellor prompt now list Vandrevala Foundation **+91 9999 666 555** (official listing; the old `1860-2662-345` was retired). When a turn is crisis-routed, the chat UI also shows a quiet tap-to-call card with 112, Tele MANAS 14416 and Vandrevala. The router stays default `CRISIS_ROUTER=off`.
 
 ## Contributing
 

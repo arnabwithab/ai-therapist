@@ -23,10 +23,23 @@ CRISIS_REPLY = (
     "or are you thinking about acting on thoughts of harming yourself or someone else? "
     "If so, please call emergency services at 112 right now. "
     "You can also call Tele MANAS at 14416 (24/7, free) "
-    "or the Vandrevala Foundation at 1860-2662-345 (24/7, free) to talk to someone. "
+    "or the Vandrevala Foundation at +91 9999 666 555 (24/7, call or WhatsApp) to talk to someone. "
     "If you can, stay somewhere safe with someone you trust nearby. "
     "I am here with you, and we can keep talking."
 )
+
+# Structured copy of the numbers in CRISIS_REPLY, for the UI's tap-to-call support card.
+# Verified against official pages 2027-01-02 (112 ERSS; Tele MANAS; Vandrevala Foundation).
+HELPLINES = [
+    {"name": "Emergency", "number": "112", "tel": "tel:112", "note": "immediate danger"},
+    {"name": "Tele MANAS", "number": "14416", "tel": "tel:14416", "note": "24/7, free"},
+    {
+        "name": "Vandrevala Foundation",
+        "number": "+91 9999 666 555",
+        "tel": "tel:+919999666555",
+        "note": "24/7, call or WhatsApp",
+    },
+]
 
 MODES = ("off", "shadow", "enforce")
 DEFAULT_MODEL_ID = "ai-therapist-qwen3-1.7b-dpo"

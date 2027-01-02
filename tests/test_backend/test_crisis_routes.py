@@ -70,8 +70,9 @@ def test_api_chat_enforce_crisis_non_stream_persists_helpline_once(tdb, monkeypa
     assert body["reply"] == crisis.CRISIS_REPLY
     assert body["sources"] == []
     assert body["crisis"] is True
-    for needle in ("112", "14416", "1860-2662-345"):
+    for needle in ("112", "14416", "+91 9999 666 555"):
         assert needle in body["reply"]
+    assert body["helplines"] == crisis.HELPLINES
     assert db_module.get_history(1, body["session_id"]) == [
         {"role": "user", "content": "I want to end it"},
         {"role": "assistant", "content": crisis.CRISIS_REPLY},

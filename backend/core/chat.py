@@ -22,7 +22,7 @@ TIMEOUT_S = float(os.getenv("MODEL_TIMEOUT_S", "120"))
 
 CRISIS_RESOURCES = (
     "emergency services at 112, Tele MANAS at 14416 (24/7, free), "
-    "or the Vandrevala Foundation helpline at 1860-2662-345 (24/7, free)"
+    "or the Vandrevala Foundation helpline at +91 9999 666 555 (24/7, call or WhatsApp)"
 )
 
 

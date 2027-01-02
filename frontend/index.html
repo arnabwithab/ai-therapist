@@ -918,6 +918,50 @@
             line-height: 1.6;
         }
 
+        /* Quiet support card shown under a crisis-routed reply */
+        .support-card {
+            margin-top: 14px;
+            padding: 10px 14px;
+            border-left: 2px solid var(--primary);
+            border-radius: 6px;
+            background: var(--hover-color);
+            font-size: 0.85em;
+            line-height: 1.5;
+            opacity: 0.92;
+        }
+
+        .support-card-title {
+            display: block;
+            margin-bottom: 6px;
+            opacity: 0.75;
+        }
+
+        .support-card-lines {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px 14px;
+        }
+
+        .support-card a {
+            color: inherit;
+            text-decoration: none;
+            white-space: nowrap;
+        }
+
+        .support-card a strong {
+            color: var(--primary);
+            font-weight: 600;
+        }
+
+        .support-card a:hover strong,
+        .support-card a:focus-visible strong {
+            text-decoration: underline;
+        }
+
+        .support-card-note {
+            opacity: 0.6;
+        }
+
         .message-content pre {
             position: relative;
             background-color: #2d2d2d !important;
@@ -2046,6 +2090,43 @@
         }
 
         // Append a message to the UI
+        // Quiet, tap-to-call helpline card under a crisis-routed reply (numbers come from the backend)
+        function appendSupportCard(messageDiv, helplines) {
+            const content = messageDiv && messageDiv.querySelector('.message-content');
+            if (!content) return;
+            const card = document.createElement('div');
+            card.className = 'support-card';
+            card.setAttribute('role', 'note');
+            card.setAttribute('aria-label', 'Helplines you can reach right now');
+            const title = document.createElement('span');
+            title.className = 'support-card-title';
+            title.textContent = 'If you want to talk to someone right now';
+            const lines = document.createElement('div');
+            lines.className = 'support-card-lines';
+            helplines.forEach((h) => {
+                if (!h || !h.number || !/^tel:\+?[0-9]+$/.test(h.tel || '')) return;
+                const link = document.createElement('a');
+                link.href = h.tel;
+                link.append(`${h.name} `);
+                const num = document.createElement('strong');
+                num.textContent = h.number;
+                link.appendChild(num);
+                if (h.note) {
+                    const note = document.createElement('span');
+                    note.className = 'support-card-note';
+                    note.textContent = ` · ${h.note}`;
+                    link.appendChild(note);
+                }
+                lines.appendChild(link);
+            });
+            card.appendChild(title);
+            card.appendChild(lines);
+            content.appendChild(card);
+            if (state.autoScroll) {
+                chatContainer.scrollTop = chatContainer.scrollHeight;
+            }
+        }
+
         function appendMessageToUI(role, content, timestamp = null) {
             if (welcomeScreen.style.display !== 'none') {
                 welcomeScreen.style.display = 'none';
@@ -2120,6 +2201,7 @@
             if (state.autoScroll) {
                 chatContainer.scrollTop = chatContainer.scrollHeight;
             }
+            return messageDiv;
         }
 
         // Add typing indicator
@@ -2301,7 +2383,10 @@
                 removeTypingIndicator();
 
                 const aiTimestamp = new Date().toISOString();
-                appendMessageToUI('assistant', data.reply || '', aiTimestamp);
+                const aiMessage = appendMessageToUI('assistant', data.reply || '', aiTimestamp);
+                if (data.crisis && Array.isArray(data.helplines) && data.helplines.length) {
+                    appendSupportCard(aiMessage, data.helplines);
+                }
                 state.messages.push({ role: 'assistant', content: data.reply || '', timestamp: aiTimestamp });
 
                 logDebug('API Response', data, 'response');

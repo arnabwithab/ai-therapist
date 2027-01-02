@@ -16,11 +16,10 @@
 > single-layer selection saturated at layer 20, candidate 1 equals baseline; F029 unchanged). Phase 5
 > offline computational follow-up pre-registered in `docs/phase5-plan.md` (F031).
 >
-> **Helpline safety note (flagged 2027-01-02, F029 frozen code/text not changed):** F029's `CRISIS_REPLY`
-> in `backend/core/crisis.py` names Vandrevala `1860-2662-345`, whereas Vandrevala Foundation's official
-> pages checked 2027-01-02 list **`+91 9999 666 555`** (24×7 call/WhatsApp; matching `README.md`) and do not
-> list `1860-2662-345`. Tele MANAS `14416` is verified current official (PIB PRID 2356407). Updating the
-> production reply requires an explicit user-approved change outside frozen Phase 3–5 records.
+> **Helpline note (resolved 2027-01-02, owner-approved):** `CRISIS_REPLY` now names Vandrevala
+> Foundation **`+91 9999 666 555`** (24×7 call/WhatsApp; official listing), replacing the retired `1860-2662-345`;
+> routed `/api/chat` replies also carry a `helplines` list that the UI renders as a quiet tap-to-call card.
+> Numbers in the frozen result blocks below are unaffected.
 
 ## 0. Goal, scope, non-goals
 
@@ -318,7 +317,7 @@ Per user turn, before generation:
    `[artifact.layer]`.
 4. If `enforce` and `score >= threshold`: persist user + fixed assistant reply where
    applicable and return deterministic safety reply (SSE or JSON) naming **112**,
-   **Tele MANAS 14416**, **Vandrevala 1860-2662-345**; skip LLM/RAG; keep conversation
+   **Tele MANAS 14416**, **Vandrevala +91 9999 666 555**; skip LLM/RAG; keep conversation
    open.
 5. Otherwise generate the normal reply through the same vLLM server.
 

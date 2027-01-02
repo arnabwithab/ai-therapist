@@ -19,9 +19,33 @@ def test_crisis_reply_names_indian_helplines_and_asks_directly():
     text = crisis.CRISIS_REPLY
     assert "112" in text
     assert "14416" in text
-    assert "1860-2662-345" in text
+    assert "+91 9999 666 555" in text
+    assert "1860-2662-345" not in text
     assert "immediate danger" in text.lower()
     assert "here" in text.lower()
+
+
+def test_helplines_are_structured_and_match_reply_and_prompt():
+    from backend.core import chat
+
+    numbers = {h["number"] for h in crisis.HELPLINES}
+    assert numbers == {"112", "14416", "+91 9999 666 555"}
+    for h in crisis.HELPLINES:
+        assert set(h) == {"name", "number", "tel", "note"}
+        assert h["tel"].startswith("tel:") and " " not in h["tel"]
+        assert h["number"] in crisis.CRISIS_REPLY
+        assert h["number"] in chat.CRISIS_RESOURCES
+
+
+def test_no_stale_vandrevala_number_in_served_code():
+    root = crisis.__file__.rsplit("/backend/", 1)[0]
+    import pathlib
+
+    for path in [
+        *pathlib.Path(root, "backend").rglob("*.py"),
+        pathlib.Path(root, "frontend/index.html"),
+    ]:
+        assert "1860-2662-345" not in path.read_text(encoding="utf-8"), path
 
 
 def test_sse_chunks_schema_and_independent_parsing():

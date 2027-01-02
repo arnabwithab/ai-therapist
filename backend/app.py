@@ -177,6 +177,7 @@ def api_chat(req: ApiChatRequest, user_id: int = Depends(_current_user)):
             "reply": crisis.CRISIS_REPLY,
             "sources": [],
             "crisis": True,
+            "helplines": crisis.HELPLINES,
         }
     # user turn is persisted before the model call: a failed turn still leaves a
     # durable transcript of the attempt (a retry may duplicate it — intended).
