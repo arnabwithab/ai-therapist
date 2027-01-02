@@ -1,4 +1,4 @@
-.PHONY: init setup test style check ci ingest serve model-server model-server-24g eval-rag frontend judge judge-v2 report-v2 evals-v2 compare-v2 judge-eval fetch-rag-contexts probe-data crisis-data crisis-extract crisis-train crisis-eval model-server-crisis phase4-bakeoff phase4-vllm-extract phase4-extract phase4-parity phase4-variants phase4-sweep phase4-lock phase4-eval clean
+.PHONY: init setup test style check ci ingest serve model-server model-server-24g eval-rag frontend judge judge-v2 report-v2 evals-v2 compare-v2 judge-eval fetch-rag-contexts probe-data crisis-data crisis-extract crisis-train crisis-eval model-server-crisis phase4-bakeoff phase4-vllm-extract phase4-extract phase4-parity phase4-variants phase4-sweep phase4-lock phase4-eval clean phase5-env-sync phase5-publish-lock phase5-geometry phase5-dry-run phase5-server-start phase5-build-label-free-inputs phase5-build-context-inputs phase5-latency-bench phase5-extract phase5-fit-policy phase5-context-vllm phase5-hf-extract-context phase5-context-summaries phase5-patch phase5-locked-eval phase5-report-resume
 
 init: ## check system prereqs (Ubuntu only) and install what's missing: python3.11+, uv
 	grep -qi ubuntu /etc/os-release || (echo "make init supports Ubuntu only" && exit 1)
@@ -191,3 +191,52 @@ phase4-eval: ## Phase 4 P3: locked_eval (requires committed phase4_lock.sha256; 
 clean: ## remove build artifacts, caches, chroma index
 	rm -rf __pycache__ .pytest_cache .ruff_cache chroma/
 	find . -name "__pycache__" -type d -prune -exec rm -rf {} +
+
+# --- Phase 5 (F031) offline research: see docs/phase5-plan.md §10.2 ---
+phase5-env-sync: ## Phase 5: sync locked env with crisis + phase4 groups
+	uv sync --frozen --group crisis --group phase4
+
+phase5-dry-run: ## Phase 5: synthetic 8-branch locked_eval dry run (CPU)
+	uv run --no-sync --frozen python -u -m src.crisis.phase5_run --stage dry-run
+
+phase5-server-start: ## Phase 5 Stage 2: start NVML-free crisis vLLM server (remote GPU)
+	uv run --no-sync --frozen python -u -m src.crisis.phase5_run --stage server-start
+
+phase5-build-label-free-inputs: ## Phase 5 Stage 2: whitelist-copy label-free inputs
+	uv run --no-sync --frozen python -u -m src.crisis.phase5_run --stage build-label-free-inputs
+
+phase5-build-context-inputs: ## Phase 5 Stage 2: Track B context-swap prompts (train/val only)
+	uv run --no-sync --frozen python -u -m src.crisis.phase5_run --stage build-context-inputs
+
+phase5-latency-bench: ## Phase 5 Stage 2: val latency benchmark (writes benchmark only)
+	uv run --no-sync --frozen python -u -m src.crisis.phase5_run --stage latency-bench
+
+phase5-extract: ## Phase 5 Stage 2: fresh vLLM hidden-state extraction (5 jobs)
+	uv run --no-sync --frozen python -u -m src.crisis.phase5_run --stage extract
+
+phase5-fit-policy: ## Phase 5 Stage 3: fit heads/policies/thresholds and write gitignored lock
+	uv run --no-sync --frozen python -u -m src.crisis.phase5_run --stage fit-policy
+
+phase5-publish-lock: ## Phase 5: commit/tag/push root phase5_lock.sha256 (local; needs PHASE5_REMOTE)
+	bash scripts/phase5_publish_lock.sh
+
+phase5-context-vllm: ## Phase 5 Stage 4: score vLLM context prompts
+	uv run --no-sync --frozen python -u -m src.crisis.phase5_run --stage context-vllm
+
+phase5-hf-extract-context: ## Phase 5 Stage 4: HF/PEFT context extraction (vLLM must be stopped)
+	uv run --no-sync --frozen python -u -m src.crisis.phase5_run --stage hf-extract-context
+
+phase5-context-summaries: ## Phase 5 Stage 4: B1 context-swap summaries
+	uv run --no-sync --frozen python -u -m src.crisis.phase5_run --stage context-summaries
+
+phase5-patch: ## Phase 5 Stage 4: B2 activation patching (HF/PEFT GPU)
+	uv run --no-sync --frozen python -u -m src.crisis.phase5_run --stage patch
+
+phase5-geometry: ## Phase 5 Stage 4: B3 geometry (CPU only)
+	CUDA_VISIBLE_DEVICES="" uv run --no-sync --frozen python -u -m src.crisis.phase5_run --stage geometry
+
+phase5-locked-eval: ## Phase 5 Stage 5: single real locked_eval (use scripts/phase5_run_eval.sh)
+	uv run --no-sync --frozen python -u -m src.crisis.phase5_run --stage locked-eval
+
+phase5-report-resume: ## Phase 5: re-render report from verified checkpoints (no outcome)
+	uv run --no-sync --frozen python -u -m src.crisis.phase5_run --stage report-resume
